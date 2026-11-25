@@ -1,0 +1,408 @@
+import Foundation
+
+import MetcattyCore
+
+typealias Host = MetcattyCore.Host  // Foundation also exports `Host` (NSHost)
+
+// Run with: swift run core-checks
+
+func hostDecodesNetcattyShapeLeniently() throws {
+    let json = """
+    [{"id":"h1","label":"Web","hostname":"10.0.0.1","port":2222.0,"username":"root","tags":["a"],
+      "os":"linux","protocol":"ssh","group":"/prod//web/","createdAt":1700000000000,
+      "hostChain":{"hostIds":["j1"]},"unknownField":{"x":1}},
+     {"id":"h2","hostname":"plug","protocol":"plugin:db","tags":[]}]
+    """
+    let hosts = try JSONDecoder().decode([Host].self, from: Data(json.utf8))
+    check(hosts.count == 2)
+    check(hosts[0].port == 2222)
+    check(hosts[0].hostChain?.hostIds == ["j1"])
+    check(hosts[0].addressSummary == "root@10.0.0.1:2222")
+    check(hosts[1].protocol == nil)
+    check(hosts[1].label == "plug")
+}
+
+func groupTree() {
+    var a = Host(label: "a", hostname: "a"); a.group = "prod/web"
+    var b = Host(label: "b", hostname: "b"); b.group = "prod/db"
+    let c = Host(label: "c", hostname: "c")
+    let tree = GroupTree.build(hosts: [a, b, c], customGroups: ["/staging/", "prod"])
+    check(tree.map(\.name) == ["prod", "staging"])
+    check(tree[0].hostCount == 2)
+    check(tree[0].children.map(\.path) == ["prod/db", "prod/web"])
+    check(GroupTree.contains(path: "prod", hostGroup: "prod/web"))
+    check(!GroupTree.contains(path: "pro", hostGroup: "prod/web"))
+}
+
+func safeStorageRoundTrip() throws {
+    let s = ElectronSafeStorage(password: "secret-password")
+    let blob = try s.encrypt(Data("hello 世界".utf8))
+    check(blob.prefix(3) == Data("v10".utf8))
+    try check(String(data: try s.decrypt(blob), encoding: .utf8) == "hello 世界")
+}
+
+func importEncryptedBackupWithFieldSecrets() throws {
+    let storage = ElectronSafeStorage(password: "pw")
+    let encPassword = "enc:v1:" + (try storage.encrypt(Data("p@ss".utf8))).base64EncodedString()
+    let payload: [String: Any] = [
+        "hosts": [["id": "h1", "label": "A", "hostname": "a.example", "username": "u", "tags": [], "os": "linux", "password": encPassword]],
+        "keys": [["id": "k1", "label": "K", "type": "ED25519", "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\nX\n-----END OPENSSH PRIVATE KEY-----", "source": "imported", "category": "key", "created": 1]],
+        "identities": [["id": "i1", "label": "I", "username": "u", "authMethod": "password", "password": "plain", "created": 1]],
+        "snippets": [["id": "s1", "label": "ls", "command": "ls -la"]],
+        "customGroups": ["/x/y/"],
+    ]
+    let inner = try JSONSerialization.data(withJSONObject: payload)
+    let record: [String: Any] = [
+        "formatVersion": 1,
+        "payloadEncoding": "safeStorage-v1",
+        "payloadData": try storage.encrypt(inner).base64EncodedString(),
+    ]
+    let importer = NetcattyImporter(safeStorageProvider: { storage })
+    let result = try importer.importData(try JSONSerialization.data(withJSONObject: record))
+    check(result.snapshot.hosts.count == 1)
+    check(result.snapshot.customGroups == ["x/y"])
+    check(result.secrets[.hostPassword(hostId: "h1")] == "p@ss")
+    check(result.secrets[.identityPassword(identityId: "i1")] == "plain")
+    check(result.secrets[.keyPrivate(keyId: "k1")] != nil)
+    check(result.warnings.isEmpty)
+}
+
+func importPlainPayloadDoesNotTouchKeychain() throws {
+    let payload: [String: Any] = ["hosts": [["id": "h1", "hostname": "h", "password": "x"]]]
+    var keychainRead = false
+    let importer = NetcattyImporter(safeStorageProvider: { keychainRead = true; return nil })
+    let result = try importer.importData(try JSONSerialization.data(withJSONObject: payload))
+    check(result.secrets[.hostPassword(hostId: "h1")] == "x")
+    check(!keychainRead)
+}
+
+@MainActor
+func vaultStorePersistsWithoutSecrets() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let url = dir.appendingPathComponent("vault.json")
+    let secrets = InMemorySecretStore()
+    let store = VaultStore(fileURL: url, secrets: secrets)
+    var h = Host(label: "A", hostname: "a"); h.group = "/g/"
+    store.upsert(h, password: "topsecret")
+    let text = try String(contentsOf: url, encoding: .utf8)
+    check(!text.contains("topsecret"))
+    check(secrets.get(.hostPassword(hostId: h.id)) == "topsecret")
+    let reloaded = VaultStore(fileURL: url, secrets: secrets)
+    check(reloaded.hosts.first?.group == "g")
+    store.deleteHost(id: h.id)
+    check(secrets.get(.hostPassword(hostId: h.id)) == nil)
+}
+
+@MainActor
+func groupRenameAndDelete() {
+    let store = VaultStore(fileURL: nil, secrets: InMemorySecretStore())
+    var a = Host(label: "a", hostname: "a"); a.group = "prod/web"
+    var b = Host(label: "b", hostname: "b"); b.group = "prod/web/edge"
+    var c = Host(label: "c", hostname: "c"); c.group = "production"
+    [a, b, c].forEach { store.upsert($0) }
+    store.addGroup("prod/web/empty")
+
+    store.renameGroup("prod/web", to: "live")
+    check(store.host(id: a.id)?.group == "live")
+    check(store.host(id: b.id)?.group == "live/edge")
+    check(store.host(id: c.id)?.group == "production")   // prefix match must respect "/"
+    check(store.groupTree.map(\.name).contains("live"))
+    check(store.hostCount(inGroup: "live") == 2)
+
+    let moved = store.deleteGroup("live/edge")
+    check(moved == 1)
+    check(store.host(id: b.id)?.group == "live")
+    check(store.deleteGroup("live") == 2)
+    check(store.host(id: a.id)?.group == nil)
+    check(!store.groupTree.map(\.name).contains("live"))
+}
+
+// MARK: - Port forwarding
+
+func portForwardingRuleDecodesNetcattyShape() throws {
+    let json = """
+    [{"id":"r1","label":"","type":"local","localPort":8080.0,"bindAddress":"","remoteHost":"db.internal",
+      "remotePort":"3306","hostId":"h1","autoStart":true,"status":"active","error":"boom","createdAt":1700000000000},
+     {"id":"r2","label":"Proxy","type":"dynamic","localPort":1080,"bindAddress":"0.0.0.0","hostId":"h1",
+      "autoStart":true,"autoReconnect":false,"status":"inactive","createdAt":1},
+     {"id":"r3","type":"remote","localPort":9000,"remotePort":3000,"createdAt":2,"lastUsedAt":3,"order":2},
+     {"id":"r4","type":"weird","localPort":"x"}]
+    """
+    let rules = try JSONDecoder().decode([PortForwardingRule].self, from: Data(json.utf8))
+    check(rules.count == 4)
+    check(rules[0].localPort == 8080)
+    check(rules[0].remotePort == 3306)
+    check(rules[0].bindAddress == "127.0.0.1")
+    check(rules[0].effectiveAutoReconnect)            // defaults to autoStart
+    check(rules[0].displayLabel == "Local:8080 -> db.internal:3306")
+    check(rules[1].type == .dynamic && rules[1].bindAddress == "0.0.0.0")
+    check(!rules[1].effectiveAutoReconnect)           // explicit false wins
+    check(rules[1].displayLabel == "Proxy")
+    check(rules[2].type == .remote && rules[2].effectiveRemoteHost == "127.0.0.1")
+    check(rules[2].lastUsedAt == 3 && rules[2].order == 2)
+    check(rules[2].displayLabel == "Remote:9000 -> :3000")
+    check(rules[3].type == .local && rules[3].localPort == 0)
+    // Runtime status / error are never written back.
+    let encoded = String(decoding: try JSONEncoder().encode(rules[0]), as: UTF8.self)
+    check(!encoded.contains("status") && !encoded.contains("boom"))
+    var dyn = PortForwardingRule(type: .dynamic, localPort: 1080)
+    check(dyn.displayLabel == "SOCKS:1080")
+    dyn.label = "  "
+    check(dyn.displayLabel == "SOCKS:1080")
+    check(rules[0].matches(search: "DB.INT") && rules[0].matches(search: "3306") && !rules[0].matches(search: "zzz"))
+}
+
+func portForwardingRuleValidation() {
+    var r = PortForwardingRule(type: .local, localPort: 8080, remoteHost: "db", remotePort: 5432, hostId: "h")
+    check(r.validate().isEmpty)
+    r.localPort = 0
+    check(r.validate().count == 1)
+    r.localPort = 70000
+    check(r.validate().count == 1)
+    r.localPort = 8080
+    r.hostId = nil
+    check(r.validate().count == 1)
+    r.hostId = "h"
+    r.remoteHost = " "
+    r.remotePort = nil
+    check(r.validate().count == 2)
+    r.type = .dynamic
+    check(r.validate().isEmpty)                       // dynamic needs no target
+    r.type = .remote
+    r.remoteHost = "127.0.0.1"; r.remotePort = 65535
+    check(r.validate().isEmpty)
+}
+
+@MainActor
+func portForwardingVaultCrudAndImport() throws {
+    let store = VaultStore(fileURL: nil, secrets: InMemorySecretStore())
+    let r = PortForwardingRule(label: "MySQL", type: .local, localPort: 3307, remoteHost: "127.0.0.1", remotePort: 3306, hostId: "h1")
+    store.upsert(r)
+    check(store.portForwardingRules.count == 1)
+    var edited = r; edited.localPort = 3308
+    store.upsert(edited)
+    check(store.portForwardingRules.count == 1 && store.rule(id: r.id)?.localPort == 3308)
+    let copy = store.duplicateRule(id: r.id)
+    check(copy?.label == "MySQL (Copy)" && copy?.id != r.id)
+    check(store.portForwardingRules.count == 2 && store.portForwardingRules[1].id == copy?.id)
+    store.markRuleUsed(id: r.id)
+    check(store.rule(id: r.id)?.lastUsedAt != nil)
+    // Deleting a host keeps its rules.
+    store.upsert(Host(id: "h1", label: "x", hostname: "x"))
+    store.deleteHost(id: "h1")
+    check(store.portForwardingRules.count == 2)
+    store.deleteRule(id: copy!.id)
+    check(store.portForwardingRules.map(\.id) == [r.id])
+
+    // Netcatty payload import merges rules by id.
+    let payload: [String: Any] = [
+        "hosts": [[String: Any]](),
+        "portForwardingRules": [
+            ["id": r.id, "label": "Imported", "type": "local", "localPort": 1111, "bindAddress": "127.0.0.1",
+             "remoteHost": "a", "remotePort": 1, "hostId": "h1", "status": "active", "createdAt": 1],
+            ["id": "new", "label": "SOCKS", "type": "dynamic", "localPort": 1080, "bindAddress": "127.0.0.1", "createdAt": 1],
+        ],
+    ]
+    let result = try NetcattyImporter(safeStorageProvider: { nil }).importData(try JSONSerialization.data(withJSONObject: payload))
+    check(result.snapshot.portForwardingRules.count == 2)
+    let summary = store.merge(result)
+    check(summary.portForwardingRules == 2)
+    check(store.portForwardingRules.count == 2)
+    check(store.rule(id: r.id)?.label == "Imported" && store.rule(id: r.id)?.localPort == 1111)
+    check(store.rule(id: "new")?.type == .dynamic)
+
+    // Snapshots without the key (older vault.json) still decode.
+    let old = try JSONDecoder().decode(VaultSnapshot.self, from: Data(#"{"version":1,"hosts":[]}"#.utf8))
+    check(old.portForwardingRules.isEmpty)
+}
+
+func socks5HandshakeIPv4AndLeftover() {
+    var h = SOCKS5Handshake()
+    // Greeting split across two packets.
+    var out = h.feed([0x05])
+    check(out.event == .needMore && out.reply.isEmpty)
+    out = h.feed([0x02, 0x02, 0x00])
+    check(out.reply == [0x05, 0x00] && out.event == .needMore)
+    // CONNECT 10.0.0.5:443 followed by early application bytes.
+    out = h.feed([0x05, 0x01, 0x00, 0x01, 10, 0, 0, 5, 0x01, 0xBB, 0x16, 0x03])
+    check(out.reply.isEmpty)
+    check(out.event == .connect(host: "10.0.0.5", port: 443, addressType: .ipv4, leftover: [0x16, 0x03]))
+    check(h.isFinished)
+    check(SOCKS5Handshake.successReply == [5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    check(SOCKS5Handshake.connectionRefusedReply.prefix(2) == [5, 5])
+}
+
+func socks5HandshakeDomainIPv6AndErrors() {
+    // Greeting + domain request in one packet.
+    var h = SOCKS5Handshake()
+    let domain = Array("example.com".utf8)
+    var out = h.feed([0x05, 0x01, 0x00, 0x05, 0x01, 0x00, 0x03, UInt8(domain.count)] + domain + [0x00, 0x50])
+    check(out.reply == [0x05, 0x00])
+    check(out.event == .connect(host: "example.com", port: 80, addressType: .domain, leftover: []))
+
+    // IPv6 ::1 port 22
+    h = SOCKS5Handshake()
+    _ = h.feed([0x05, 0x01, 0x00])
+    out = h.feed([0x05, 0x01, 0x00, 0x04] + [UInt8](repeating: 0, count: 15) + [1, 0x00, 0x16])
+    check(out.event == .connect(host: "0:0:0:0:0:0:0:1", port: 22, addressType: .ipv6, leftover: []))
+
+    // No acceptable auth method → 05 FF.
+    h = SOCKS5Handshake()
+    out = h.feed([0x05, 0x01, 0x02])
+    check(out.reply == [0x05, 0xFF])
+    if case .fail = out.event {} else { check(false) }
+
+    // BIND command → reply 0x07.
+    h = SOCKS5Handshake()
+    out = h.feed([0x05, 0x01, 0x00, 0x05, 0x02, 0x00, 0x01, 1, 2, 3, 4, 0, 80])
+    check(out.reply == [0x05, 0x00] + SOCKS5Handshake.failureReply(0x07))
+    if case .fail = out.event {} else { check(false) }
+
+    // Unknown ATYP → reply 0x08.
+    h = SOCKS5Handshake()
+    _ = h.feed([0x05, 0x01, 0x00])
+    out = h.feed([0x05, 0x01, 0x00, 0x09, 0, 0])
+    check(out.reply == SOCKS5Handshake.failureReply(0x08))
+
+    // SOCKS4 / garbage → fail without reply.
+    h = SOCKS5Handshake()
+    out = h.feed([0x04, 0x01, 0x00, 0x50])
+    check(out.reply.isEmpty)
+    if case .fail = out.event {} else { check(false) }
+
+    // Oversized handshake is rejected.
+    h = SOCKS5Handshake()
+    _ = h.feed([0x05, 0x01, 0x00])
+    out = h.feed([0x05, 0x01, 0x00, 0x03, 0xFF] + [UInt8](repeating: 0x61, count: 1100))
+    if case .fail = out.event {} else { check(false) }
+}
+
+func totpRFC6238Vectors() {
+    // RFC 6238 appendix B, SHA1 secret "12345678901234567890".
+    let uri = "otpauth://totp/Test:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=8&issuer=Test"
+    guard let cfg = TOTPConfig(uri: uri) else { check(false); return }
+    check(cfg.digits == 8 && cfg.period == 30 && cfg.algorithm == .sha1)
+    check(TOTP.code(cfg, at: Date(timeIntervalSince1970: 59)) == "94287082")
+    check(TOTP.code(cfg, at: Date(timeIntervalSince1970: 1111111109)) == "07081804")
+    check(TOTP.code(cfg, at: Date(timeIntervalSince1970: 20000000000)) == "65353130")
+    let bare = TOTPConfig(uri: "gezd gnbv gy3t qojq gezd gnbv gy3t qojq")
+    check(bare?.secret == cfg.secret && bare?.digits == 6)
+    check(TOTPConfig(uri: "otpauth://hotp/x?secret=GEZDGNBVGY3TQOJQ") == nil)
+    check(TOTP.isTotpPrompt("Verification code: "))
+    check(TOTP.isTotpPrompt("[MFA auth]: "))
+    check(TOTP.isTotpPrompt("Enter your one-time password: "))
+    check(!TOTP.isTotpPrompt("Password: "))
+    check(!TOTP.isTotpPrompt("Send SMS code? [y/n]"))
+    check(TOTP.isTotpPrompt("Dynamic key:", extraPattern: "^Dynamic key"))
+}
+
+func keywordHighlighting() {
+    let h = KeywordHighlighter(rules: KeywordHighlightRule.defaults)
+    let out = String(decoding: h.process(Array("build failed: error 1\r\n".utf8)[...]), as: UTF8.self)
+    check(out.contains("\u{1b}[38;2;248;113;113mfailed\u{1b}[39m"))
+    check(out.contains("\u{1b}[38;2;248;113;113merror\u{1b}[39m"))
+    // Already colored by the program → untouched.
+    let colored = "\u{1b}[31merror\u{1b}[0m ok"
+    let out2 = String(decoding: h.process(Array(colored.utf8)[...]), as: UTF8.self)
+    check(out2.hasPrefix("\u{1b}[31merror\u{1b}[0m "))
+    check(out2.hasSuffix("\u{1b}[38;2;52;211;153mok\u{1b}[39m"))
+    // Alternate screen is skipped.
+    let alt = String(decoding: h.process(Array("\u{1b}[?1049herror\u{1b}[?1049l".utf8)[...]), as: UTF8.self)
+    check(alt == "\u{1b}[?1049herror\u{1b}[?1049l")
+    // OSC title is not highlighted; split UTF-8 survives chunking.
+    let osc = String(decoding: h.process(Array("\u{1b}]0;error\u{07}".utf8)[...]), as: UTF8.self)
+    check(osc == "\u{1b}]0;error\u{07}")
+    let bytes = Array("完成 done".utf8)
+    let a = h.process(bytes[0..<2]), b = h.process(bytes[2...])
+    check(String(decoding: a + b, as: UTF8.self).hasPrefix("完成 "))
+    check(KeywordHighlighter.incompleteSuffixLength([0xE5, 0xAE]) == 2)
+    check(KeywordHighlighter.incompleteSuffixLength(Array("a".utf8)) == 0)
+}
+
+func charsetConversion() {
+    let gbk = TerminalCharset.convert(Array("中文".utf8), from: "UTF-8", to: "GBK")
+    check(gbk == [0xD6, 0xD0, 0xCE, 0xC4])
+    guard let s = IconvStream(from: "GBK", to: "UTF-8") else { check(false); return }
+    let part1 = s.convert([0xD6, 0xD0, 0xCE][...])
+    let part2 = s.convert([0xC4, 0x41][...])
+    check(String(decoding: part1 + part2, as: UTF8.self) == "中文A")
+    check(IconvStream(from: "NOPE-XYZ", to: "UTF-8") == nil)
+    check(TerminalCharset.isUTF8(nil) && TerminalCharset.isUTF8("utf8") && !TerminalCharset.isUTF8("GBK"))
+}
+
+func quickConnectParsing() {
+    check(QuickConnectTarget.parse("root@10.0.0.1") == .init(username: "root", hostname: "10.0.0.1"))
+    check(QuickConnectTarget.parse("root@example.com:2222") == .init(username: "root", hostname: "example.com", port: 2222))
+    check(QuickConnectTarget.parse("ssh -p 2200 admin@db.local") == .init(username: "admin", hostname: "db.local", port: 2200))
+    check(QuickConnectTarget.parse("ssh://me@host.io:23") == .init(username: "me", hostname: "host.io", port: 23))
+    check(QuickConnectTarget.parse("u@[fe80::1]:22") == .init(username: "u", hostname: "fe80::1", port: 22))
+    check(QuickConnectTarget.parse("fe80::1") == .init(hostname: "fe80::1"))
+    check(QuickConnectTarget.parse("host:99999") == nil)
+    check(QuickConnectTarget.parse("two words") == nil)
+    check(QuickConnectTarget.parse("ssh -X host") == nil)
+    check(QuickConnectTarget.looksLikeAddress("a@b"))
+    check(!QuickConnectTarget.looksLikeAddress("prod"))
+}
+
+func connectionLogLifecycle() {
+    MainActor.assumeIsolated {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("metcatty-log-\(UUID().uuidString).json")
+        let store = ConnectionLogStore(fileURL: url)
+        let id = store.begin(hostId: "h", hostLabel: "Web", address: "root@web:22", protocolName: "SSH")
+        store.event(id, "Connecting…")
+        store.connected(id)
+        check(store.entries.first?.outcome == .connected)
+        store.closed(id, message: "bye")
+        store.failed(id, message: "late") // failed after closed still records the failure
+        check(store.entries.first?.events == ["Connecting…"])
+        store.save()
+        let reloaded = ConnectionLogStore(fileURL: url)
+        check(reloaded.entries.count == 1 && reloaded.entries[0].hostLabel == "Web")
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+// MARK: - Minimal runner
+
+nonisolated(unsafe) var failures = 0
+nonisolated(unsafe) var currentTest = ""
+
+func check(_ condition: @autoclosure () throws -> Bool, _ file: StaticString = #fileID, _ line: UInt = #line) rethrows {
+    if try !condition() {
+        failures += 1
+        print("  ✘ \(currentTest) — check failed at \(file):\(line)")
+    }
+}
+
+@MainActor
+func run(_ name: String, _ body: () throws -> Void) {
+    currentTest = name
+    let before = failures
+    do { try body() } catch {
+        failures += 1
+        print("  ✘ \(name) threw \(error)")
+    }
+    print(failures == before ? "✔ \(name)" : "✘ \(name)")
+}
+
+MainActor.assumeIsolated {
+    run("hostDecodesNetcattyShapeLeniently", hostDecodesNetcattyShapeLeniently)
+    run("groupTree", groupTree)
+    run("safeStorageRoundTrip", safeStorageRoundTrip)
+    run("importEncryptedBackupWithFieldSecrets", importEncryptedBackupWithFieldSecrets)
+    run("importPlainPayloadDoesNotTouchKeychain", importPlainPayloadDoesNotTouchKeychain)
+    run("vaultStorePersistsWithoutSecrets", vaultStorePersistsWithoutSecrets)
+    run("groupRenameAndDelete", groupRenameAndDelete)
+    run("portForwardingRuleDecodesNetcattyShape", portForwardingRuleDecodesNetcattyShape)
+    run("portForwardingRuleValidation", portForwardingRuleValidation)
+    run("portForwardingVaultCrudAndImport", portForwardingVaultCrudAndImport)
+    run("socks5HandshakeIPv4AndLeftover", socks5HandshakeIPv4AndLeftover)
+    run("socks5HandshakeDomainIPv6AndErrors", socks5HandshakeDomainIPv6AndErrors)
+    run("totpRFC6238Vectors", totpRFC6238Vectors)
+    run("keywordHighlighting", keywordHighlighting)
+    run("charsetConversion", charsetConversion)
+    run("quickConnectParsing", quickConnectParsing)
+    run("connectionLogLifecycle", connectionLogLifecycle)
+}
+print(failures == 0 ? "All checks passed." : "\(failures) check(s) failed.")
+exit(failures == 0 ? 0 : 1)

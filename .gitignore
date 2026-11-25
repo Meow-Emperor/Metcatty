@@ -1,0 +1,7 @@
+.build/
+build/
+.snow/
+*.xcodeproj/
+.swiftpm/
+.DS_Store
+.build-pf/

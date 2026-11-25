@@ -1,0 +1,44 @@
+// swift-tools-version:5.9
+// The swift-tools-version declares the minimum version of Swift required to build this package.
+
+//
+// Modified for Metcatty: vendored copy of Citadel 0.12.1. Uses the vendored
+// swift-nio-ssh, drops the example/test targets, and adds a configurable
+// login timeout + channel hook (see ClientSession.swift).
+import PackageDescription
+
+let package = Package(
+    name: "Citadel",
+    platforms: [
+        .macOS(.v14),
+        .iOS(.v17)
+    ],
+    products: [
+        .library(
+            name: "Citadel",
+            targets: ["Citadel"]
+        ),
+    ],
+    dependencies: [
+        .package(path: "../swift-nio-ssh"),
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.81.0"),
+        .package(url: "https://github.com/apple/swift-log.git", from: "1.0.0"),
+        .package(url: "https://github.com/attaswift/BigInt.git", from: "5.2.0"),
+        .package(url: "https://github.com/apple/swift-crypto.git", from: "3.12.3"),
+    ],
+    targets: [
+        .target(name: "CCitadelBcrypt"),
+        .target(
+            name: "Citadel",
+            dependencies: [
+                .target(name: "CCitadelBcrypt"),
+                .product(name: "NIOSSH", package: "swift-nio-ssh"),
+                .product(name: "NIO", package: "swift-nio"),
+                .product(name: "Crypto", package: "swift-crypto"),
+                .product(name: "_CryptoExtras", package: "swift-crypto"),
+                .product(name: "BigInt", package: "BigInt"),
+                .product(name: "Logging", package: "swift-log"),
+            ]
+        ),
+    ]
+)
