@@ -14,6 +14,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
+            // Running session logs are flushed before the process goes away.
+            MetcattyApp.sharedModel.stopAllSessionLogs()
             MetcattyApp.sharedModel.saveSessionLayout()
             MetcattyApp.sharedModel.connectionLogs.save()
         }
@@ -106,6 +108,18 @@ struct MetcattyCommands: Commands {
             Button("Clear Screen") { model.activeTab?.focusedSession?.clearScreen() }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
                 .disabled(model.activeTab?.focusedSession == nil)
+            Divider()
+            Button(model.activeTab?.focusedSession?.isSessionLogging == true
+                   ? LocalizedStringKey("Stop Session Log")
+                   : LocalizedStringKey("Start Session Log…")) {
+                if let session = model.activeTab?.focusedSession { model.toggleSessionLog(for: session) }
+            }
+            .keyboardShortcut("l", modifiers: [.command, .option])
+            .disabled(model.activeTab?.focusedSession == nil)
+            Button("Session Log in Finder") {
+                if let session = model.activeTab?.focusedSession { model.revealSessionLog(for: session) }
+            }
+            .disabled(model.activeTab?.focusedSession?.hasSessionLog != true)
             Divider()
             Button("Next Tab") { model.selectTab(offset: 1) }
                 .keyboardShortcut("]", modifiers: [.command, .shift])

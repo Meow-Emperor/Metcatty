@@ -362,6 +362,512 @@ func connectionLogLifecycle() {
     }
 }
 
+// MARK: - Session logs
+
+/// Captures a `stop` result across the writer's serial queue.
+final class SessionLogStopBox: @unchecked Sendable {
+    var result: Result<URL, Error>?
+}
+
+struct SessionLogTestError: Error {}
+
+/// Synchronously waits for a writer to finish.
+func finishSessionLog(_ writer: SessionLogWriter) throws -> URL {
+    let box = SessionLogStopBox()
+    let semaphore = DispatchSemaphore(value: 0)
+    writer.stop { result in
+        box.result = result
+        semaphore.signal()
+    }
+    semaphore.wait()
+    guard let result = box.result else { throw SessionLogTestError() }
+    return try result.get()
+}
+
+/// Fresh sub-directory under the system temporary directory.
+func sessionLogDirectory(_ name: String) throws -> URL {
+    let url = FileManager.default.temporaryDirectory
+        .appendingPathComponent("metcatty-sessionlog-\(name)-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    return url
+}
+
+func readLog(_ url: URL) throws -> String {
+    try String(contentsOf: url, encoding: .utf8)
+}
+
+/// Compares the file at `url` with `expected` without the `try`-in-autoclosure
+/// restriction of `check`.
+func checkLog(_ url: URL, _ expected: String, _ line: UInt = #line) throws {
+    let actual = try readLog(url)
+    if actual != expected {
+        failures += 1
+        print("  ✘ \(currentTest) — log mismatch at line \(line): \(actual.debugDescription) != \(expected.debugDescription)")
+    }
+}
+
+func fixedDate(
+    _ year: Int, _ month: Int, _ day: Int,
+    _ hour: Int, _ minute: Int, _ second: Int, _ millisecond: Int = 0
+) -> Date {
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    var components = DateComponents()
+    components.year = year; components.month = month; components.day = day
+    components.hour = hour; components.minute = minute; components.second = second
+    components.nanosecond = millisecond * 1_000_000
+    return calendar.date(from: components) ?? Date(timeIntervalSince1970: 0)
+}
+
+func sessionLogNaming() throws {
+    // safePathSegment: separators, control characters, dots, reserved names.
+    check(SessionLogNaming.safePathSegment("prod/web:db*1", fallback: "x") == "prod_web_db_1")
+    check(SessionLogNaming.safePathSegment("Web Server") == "Web Server")
+    check(SessionLogNaming.safePathSegment("..") == "unknown")
+    check(SessionLogNaming.safePathSegment("") == "unknown")
+    check(SessionLogNaming.safePathSegment("  ") == "unknown")
+    check(SessionLogNaming.safePathSegment("logs...") == "logs___")
+    check(SessionLogNaming.safePathSegment("CON", fallback: "x") == "CON_")
+    check(SessionLogNaming.safePathSegment("com1.txt", fallback: "x") == "com1.txt_")
+    check(SessionLogNaming.safePathSegment("bad\u{7}name", fallback: "x") == "bad_name")
+
+    let date = fixedDate(2024, 1, 2, 3, 4, 5, 678)
+    check(SessionLogNaming.localISOString(date) == "2024-01-02T03-04-05")
+    check(SessionLogNaming.logTimestamp(date) == "2024-01-02 03:04:05.678")
+    check(SessionLogNaming.timestampedLine("echo hi", timestamp: date) == "[2024-01-02 03:04:05.678] echo hi")
+    check(SessionLogNaming.timestampedLine("", timestamp: date) == "")
+
+    check(SessionLogNaming.defaultFileName(sessionName: "Web Server", date: date, format: .txt)
+        == "Web Server_2024-01-02T03-04-05.txt")
+    check(SessionLogNaming.defaultFileName(sessionName: "a/b", date: date, format: .raw)
+        == "a_b_2024-01-02T03-04-05.log")
+    check(SessionLogFormat.allCases.map(\.fileExtension) == ["txt", "log", "html"])
+
+    // Extension completion is case-insensitive.
+    let plain = URL(fileURLWithPath: "/tmp/log")
+    check(SessionLogNaming.normalizedURL(plain, format: .txt).path == "/tmp/log.txt")
+    check(SessionLogNaming.normalizedURL(plain, format: .raw).path == "/tmp/log.log")
+    check(SessionLogNaming.normalizedURL(plain, format: .html).path == "/tmp/log.html")
+    check(SessionLogNaming.normalizedURL(URL(fileURLWithPath: "/tmp/a.TXT"), format: .txt).path == "/tmp/a.TXT")
+}
+
+func sessionLogRendererBasics() throws {
+    // `\r` overwrites: a progress bar keeps only its last state.
+    let progress = TerminalTextRenderer()
+    progress.feed("10%\r20%\r100%\n")
+    check(progress.plainText() == "100%")
+
+    // Backspace moves the cursor, it does not delete.
+    let backspace = TerminalTextRenderer()
+    backspace.feed("abc\u{8}\u{8}X\n")
+    check(backspace.plainText() == "aXc")
+
+    // EL 0 (`ESC[K`) truncates from the cursor.
+    let erase = TerminalTextRenderer()
+    erase.feed("abcdef\u{1B}[3G\u{1B}[K\n")
+    check(erase.plainText() == "ab")
+
+    // SGR styles are stripped from txt but rendered as spans in HTML.
+    let styled = TerminalTextRenderer()
+    styled.feed("\u{1B}[1;31mred\u{1B}[0m plain\n")
+    check(styled.plainText() == "red plain")
+    let styledHtml = styled.htmlContent()
+    check(styledHtml.contains("<span style=\"color: var(--ansi-1, #cd3131); font-weight: 700\">red</span>"))
+    check(styledHtml.contains(" plain"))
+
+    // Truecolor and 256-color become CSS variables with hex fallbacks.
+    let rgb = TerminalTextRenderer()
+    rgb.feed("\u{1B}[38;2;18;52;86mX\u{1B}[0m\n")
+    check(rgb.htmlContent().contains("var(--term-custom-123456, #123456)"))
+    check(SessionLogHTML.wrap(htmlContent: rgb.htmlContent(), hostLabel: "h", startTime: Date())
+        .contains("--term-custom-123456"))
+
+    let ansi256 = TerminalTextRenderer()
+    ansi256.feed("\u{1B}[38;5;196mX\u{1B}[0m\n")
+    check(ansi256.htmlContent().contains("var(--term-custom-ff0000, #ff0000)"))
+
+    // Alternate screen: vim/less/htop paint is dropped, shell history is kept.
+    let alternate = TerminalTextRenderer()
+    alternate.feed("before\n")
+    alternate.feed("\u{1B}[?1049h")
+    alternate.feed("TUI junk\r\n~ tilde rows\n")
+    check(alternate.alternateScreenActive)
+    alternate.feed("\u{1B}[?1049l")
+    check(!alternate.alternateScreenActive)
+    alternate.feed("after\n")
+    let alternateText = alternate.plainText()
+    check(!alternateText.contains("TUI junk"))
+    check(!alternateText.contains("tilde"))
+    check(alternateText.contains("before") && alternateText.contains("after"))
+
+    // OSC (window title) never leaks into the log.
+    let osc = TerminalTextRenderer()
+    osc.feed("\u{1B}]0;my title\u{7}prompt$ \n")
+    check(osc.plainText() == "prompt$")
+
+    // CJK/emoji are two columns wide.
+    let wide = TerminalTextRenderer()
+    wide.feed("你好")
+    check(wide.cursorColumn == 4)
+    // Overwriting either half of a wide glyph removes it; the next glyph is intact.
+    wide.feed("\u{1B}[1Gx\n")
+    check(!wide.plainText().contains("你"))
+    check(wide.plainText().hasSuffix("好"))
+    let emoji = TerminalTextRenderer()
+    emoji.feed("🙂\n")
+    check(emoji.cursorColumn == 0 && emoji.plainText() == "🙂")
+
+    // RIS resets styles and keeps what was already logged.
+    let ris = TerminalTextRenderer()
+    ris.feed("\u{1B}[;H\u{1B}[2Jold\n\u{1B}[31mred\u{1B}cnew\n")
+    let risText = ris.plainText()
+    check(risText.contains("new"))
+    check(!ris.alternateScreenActive)
+
+    // `clear` (ED2) keeps the history already logged and appends the new screen.
+    let cleared = TerminalTextRenderer()
+    cleared.feed("first\nsecond\n\u{1B}[H\u{1B}[2Jprompt$ ")
+    let clearedText = cleared.plainText()
+    check(clearedText.contains("first") && clearedText.contains("second"))
+    check(clearedText.hasSuffix("prompt$"))
+
+    // `ESC[2K` clears the whole current line.
+    let wholeLine = TerminalTextRenderer()
+    wholeLine.feed("keep\nremove me\u{1B}[2K\n")
+    check(wholeLine.plainText() == "keep")
+
+    // Remote output cannot inject markup into the HTML log.
+    let markup = TerminalTextRenderer()
+    markup.feed("<b>&</b>\n")
+    let markupHtml = markup.htmlContent()
+    check(markupHtml == "&lt;b&gt;&amp;&lt;/b&gt;")
+    check(!markupHtml.contains("<b>"))
+
+    // Cursor addressing + erase display 1 (everything above the cursor row).
+    let addressed = TerminalTextRenderer()
+    addressed.feed("aaa\nbbb\nccc\u{1B}[2;2H\u{1B}[1J")
+    let addressedText = addressed.plainText()
+    check(!addressedText.contains("aaa"))
+    check(addressedText.contains("  b") && addressedText.hasSuffix("ccc"))
+}
+
+func sessionLogInitialLineDetection() throws {
+    // Prompt at the cursor.
+    let prompt = SessionLogInitialLine.detect(.init(
+        rows: [.init(text: "user@host:~$ ")], cursorX: 13, cursorY: 0
+    ))
+    check(prompt == "user@host:~$ ")
+
+    // Alternate screen: nothing to seed.
+    check(SessionLogInitialLine.detect(.init(
+        rows: [.init(text: "user@host:~$ ")], cursorX: 13, cursorY: 0, isAlternate: true
+    )) == "")
+
+    // Command already typed: the nearest prompt row wins.
+    check(SessionLogInitialLine.detect(.init(
+        rows: [.init(text: "user@host:~$ "), .init(text: "ls -la")],
+        cursorX: 6, cursorY: 1
+    )) == "user@host:~$ ")
+
+    // Wrapped logical line is joined before matching.
+    check(SessionLogInitialLine.detect(.init(
+        rows: [.init(text: "user@host:~$ a-very-long"), .init(text: "command", isWrapped: true)],
+        cursorX: 7, cursorY: 1
+    )) == "user@host:~$ a-very-longcommand")
+
+    // Windows cmd prompt.
+    check(SessionLogInitialLine.detect(.init(
+        rows: [.init(text: "C:\\Users\\me>")], cursorX: 13, cursorY: 0
+    )) == "C:\\Users\\me>")
+
+    // No prompt at all: falls back to the cursor's logical prefix.
+    check(SessionLogInitialLine.detect(.init(
+        rows: [.init(text: "plain output")], cursorX: 5, cursorY: 0
+    )) == "plain")
+}
+
+func sessionLogWriterFormats() throws {
+    let directory = try sessionLogDirectory("formats")
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    // raw: bytes are kept verbatim, escape sequences included.
+    let rawURL = directory.appendingPathComponent("raw.log")
+    let rawWriter = try SessionLogWriter(
+        fileURL: rawURL, format: .raw, hostLabel: "test", timestampsEnabled: false
+    )
+    rawWriter.append("abc\u{1B}[31mdef\r\n")
+    let finishedRaw = try finishSessionLog(rawWriter)
+    check(finishedRaw == rawURL)
+    try checkLog(rawURL, "abc\u{1B}[31mdef\r\n")
+
+    // txt: rendered screen text, no escape sequences.
+    let txtURL = directory.appendingPathComponent("plain.txt")
+    let txtWriter = try SessionLogWriter(
+        fileURL: txtURL, format: .txt, hostLabel: "test", timestampsEnabled: false
+    )
+    txtWriter.append("one\r\ntwo\n")
+    txtWriter.append("progress\rprogress done\n")
+    _ = try finishSessionLog(txtWriter)
+    try checkLog(txtURL, "one\ntwo\nprogress done")
+
+    // html: full document with styled spans.
+    let htmlURL = directory.appendingPathComponent("styled.html")
+    let htmlWriter = try SessionLogWriter(
+        fileURL: htmlURL, format: .html, hostLabel: "web-1", timestampsEnabled: false
+    )
+    htmlWriter.append("\u{1B}[32mok\u{1B}[0m done\n")
+    _ = try finishSessionLog(htmlWriter)
+    let html = try readLog(htmlURL)
+    check(html.hasPrefix("<!DOCTYPE html>"))
+    check(html.contains("Host: web-1"))
+    check(html.contains("color: var(--ansi-2, #0dbc79)\">ok</span>"))
+    check(!html.contains("\u{1B}"))
+
+    // Repeated stop is safe and reports the same file.
+    let stoppedAgain = try finishSessionLog(htmlWriter)
+    check(stoppedAgain == htmlURL)
+    check(htmlWriter.lastError == nil)
+
+    // Initial prompt line: a leading `\r` must not overwrite it.
+    let seededURL = directory.appendingPathComponent("seeded.txt")
+    let seeded = try SessionLogWriter(
+        fileURL: seededURL, format: .txt, hostLabel: "test", timestampsEnabled: false,
+        initialLine: "user@host:~$ "
+    )
+    seeded.append("\rls\n")
+    _ = try finishSessionLog(seeded)
+    // Trailing blanks are trimmed per line (Netcatty `replace(/[ \t]+$/g, "")`).
+    let seededText = try readLog(seededURL)
+    check(seededText == "user@host:~$\nls")
+
+    // A log started inside vim seeds the alternate-screen guard: nothing is written.
+    let vimURL = directory.appendingPathComponent("vim.txt")
+    let vim = try SessionLogWriter(
+        fileURL: vimURL, format: .txt, hostLabel: "test", timestampsEnabled: false,
+        alternateScreenActive: true
+    )
+    check(vim.alternateScreenActive)
+    vim.append("~ tilde rows\r\nstatus line\n")
+    _ = try finishSessionLog(vim)
+    let vimText = try readLog(vimURL)
+    check(!vimText.contains("tilde") && vimText.isEmpty)
+}
+
+func sessionLogWriterFlushing() throws {
+    let directory = try sessionLogDirectory("flushing")
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    // The periodic timer writes the snapshot without waiting for `stop`.
+    let url = directory.appendingPathComponent("timer.txt")
+    let writer = try SessionLogWriter(
+        fileURL: url, format: .txt, hostLabel: "test", timestampsEnabled: false
+    )
+    writer.append("tick\n")
+    let deadline = Date().addingTimeInterval(5)
+    var flushed = ""
+    while Date() < deadline {
+        flushed = (try? readLog(url)) ?? ""
+        if flushed.contains("tick") { break }
+        Thread.sleep(forTimeInterval: 0.05)
+    }
+    check(flushed.contains("tick"))
+    _ = try finishSessionLog(writer)
+
+    // Exceeding 64 KB flushes immediately on the appending thread.
+    let bigURL = directory.appendingPathComponent("big.log")
+    let bigWriter = try SessionLogWriter(
+        fileURL: bigURL, format: .raw, hostLabel: "test", timestampsEnabled: false
+    )
+    let line = String(repeating: "x", count: 1024) + "\n"
+    for _ in 0..<70 { bigWriter.append(line) }
+    let bigDeadline = Date().addingTimeInterval(5)
+    var bigSize = 0
+    while Date() < bigDeadline {
+        bigSize = (try? Data(contentsOf: bigURL).count) ?? 0
+        if bigSize > 0 { break }
+        Thread.sleep(forTimeInterval: 0.02)
+    }
+    check(bigSize >= 64 * 1024)
+    _ = try finishSessionLog(bigWriter)
+    let finalSize = (try? Data(contentsOf: bigURL).count) ?? 0
+    check(finalSize == 70 * line.utf8.count)
+}
+
+func sessionLogWriterTimestamps() throws {
+    let directory = try sessionLogDirectory("timestamps")
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let date = fixedDate(2024, 1, 2, 3, 4, 5, 678)
+    let url = directory.appendingPathComponent("stamped.txt")
+    let writer = try SessionLogWriter(
+        fileURL: url, format: .txt, hostLabel: "test", startTime: date,
+        timestampsEnabled: true, now: { date }
+    )
+    writer.append("echo hi\n")
+    _ = try finishSessionLog(writer)
+    let stamped = try readLog(url)
+    check(stamped == "[2024-01-02 03:04:05.678] echo hi")
+
+    // html lines get the same prefix, inside the document body.
+    let htmlURL = directory.appendingPathComponent("stamped.html")
+    let htmlWriter = try SessionLogWriter(
+        fileURL: htmlURL, format: .html, hostLabel: "test", startTime: date,
+        timestampsEnabled: true, now: { date }
+    )
+    htmlWriter.append("echo hi\n")
+    _ = try finishSessionLog(htmlWriter)
+    let stampedHtml = try readLog(htmlURL)
+    check(stampedHtml.contains("[2024-01-02 03:04:05.678] echo hi"))
+
+    // raw never gets timestamps.
+    let rawURL = directory.appendingPathComponent("stamped.log")
+    let rawWriter = try SessionLogWriter(
+        fileURL: rawURL, format: .raw, hostLabel: "test", startTime: date,
+        timestampsEnabled: true, now: { date }
+    )
+    rawWriter.append("echo hi\n")
+    _ = try finishSessionLog(rawWriter)
+    let rawStamped = try readLog(rawURL)
+    check(rawStamped == "echo hi\n")
+}
+
+/// The app feeds decoded transport bytes to the log; a chunk boundary inside a
+/// multi-byte character must not produce replacement characters. Also replays
+/// the manual acceptance scenario (`echo hello; printf 'a\rb\n'`).
+func sessionLogTextChunking() throws {
+    // A 3-byte character split across two chunks, plus an emoji split twice.
+    var chunker = SessionLogTextChunker()
+    let text = "你e\u{1F600}"
+    let bytes = Array(text.utf8)
+    check(bytes.count == 3 + 1 + 4)
+    check(chunker.consume(Array(bytes[0..<1])) == "")
+    check(chunker.pending.count == 1)
+    check(chunker.consume(Array(bytes[1..<4])) == "你e")
+    check(chunker.pending.isEmpty)
+    check(chunker.consume(Array(bytes[4..<6])) == "")
+    check(chunker.pending.count == 2)
+    let rest = chunker.consume(Array(bytes[6...]))
+    check(chunker.pending.isEmpty)
+    // The emoji's remaining bytes complete it (its first half was pending).
+    check(rest == "\u{1F600}")
+    // Nothing is lost across the boundary.
+    var whole = SessionLogTextChunker()
+    var joined = ""
+    for byte in bytes { joined += whole.consume([byte]) }
+    joined += whole.flush()
+    check(joined == text)
+
+    // Plain ASCII passes through unchanged.
+    var ascii = SessionLogTextChunker()
+    check(ascii.consume(Array("hello\n".utf8)) == "hello\n")
+    check(ascii.pending.isEmpty)
+    check(ascii.flush() == "")
+
+    // A dangling lead byte is emitted by `flush`, not swallowed.
+    var dangling = SessionLogTextChunker()
+    let broken = Array("x".utf8) + [0xE4, 0xBD]
+    check(dangling.consume(broken) == "x")
+    check(dangling.pending.count == 2)
+    check(!dangling.flush().isEmpty)
+    check(dangling.pending.isEmpty)
+
+    // Acceptance scenario: `echo hello; printf 'a\rb\n'` on a txt log. The
+    // chunker splits the echo deliberately in the middle of "hello".
+    let directory = try sessionLogDirectory("acceptance")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("acceptance.txt")
+    let writer = try SessionLogWriter(fileURL: url, format: .txt, hostLabel: "local")
+    var stream = SessionLogTextChunker()
+    let typed = Array("user@host:~$ echo hello\r\n".utf8)
+    writer.append(stream.consume(Array(typed[0..<20])))
+    writer.append(stream.consume(Array(typed[20...])))
+    writer.append(stream.consume(Array("hello\r\n".utf8)))
+    writer.append(stream.consume(Array("user@host:~$ printf 'a\\rb\\n'\r\n".utf8)))
+    writer.append(stream.consume(Array("a\rb\n".utf8)))
+    let tail = stream.flush()
+    if !tail.isEmpty { writer.append(tail) }
+    _ = try finishSessionLog(writer)
+
+    let log = try readLog(url)
+    let lines = log.components(separatedBy: "\n")
+    check(log.contains("hello"))
+    check(lines.contains("b"))
+    check(!lines.contains("a"))
+    check(!log.contains("\u{FFFD}"))
+}
+
+/// `yes | head -200000`-sized output: everything ends up in the file, and the
+/// throttled snapshot keeps the total cost roughly linear.
+func sessionLogWriterLargeOutput() throws {
+    let directory = try sessionLogDirectory("large")
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let lineCount = 200_000
+    let chunk = String(repeating: "y\r\n", count: 1024) // ~3 KB, like a PTY read
+    for format in [SessionLogFormat.txt, .raw] {
+        let url = directory.appendingPathComponent("yes.\(format.fileExtension)")
+        let writer = try SessionLogWriter(fileURL: url, format: format, hostLabel: "local")
+        let started = Date()
+        var appendTime: TimeInterval = 0
+        for _ in 0..<(lineCount / 1024) {
+            let t = Date()
+            writer.append(chunk)
+            appendTime += Date().timeIntervalSince(t)
+        }
+        let remainder = lineCount % 1024
+        writer.append(String(repeating: "y\r\n", count: remainder))
+        _ = try finishSessionLog(writer)
+        let elapsed = Date().timeIntervalSince(started)
+        print("    \(format.rawValue): \(lineCount) lines in \(String(format: "%.2f", elapsed))s "
+            + "(append on caller: \(String(format: "%.3f", appendTime))s)")
+        // `append` only enqueues: the caller (the main thread in the app) never waits.
+        check(appendTime < 0.5)
+        check(elapsed < 20)
+        let data = try Data(contentsOf: url)
+        if format == .raw {
+            check(data.count == lineCount * 3)
+        } else {
+            let text = String(decoding: data, as: UTF8.self)
+            check(text.split(separator: "\n", omittingEmptySubsequences: false).count == lineCount)
+        }
+    }
+}
+
+/// `flush` brings a running txt/html log up to date on disk (used before
+/// Open / Open With…), and a later `stop` still finalises the same file.
+func sessionLogWriterExplicitFlush() throws {
+    let directory = try sessionLogDirectory("flush")
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    for format in [SessionLogFormat.txt, .html, .raw] {
+        let url = directory.appendingPathComponent("flush.\(format.fileExtension)")
+        let writer = try SessionLogWriter(fileURL: url, format: format, hostLabel: "h")
+        writer.append("first\n")
+        let box = SessionLogStopBox()
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.flush { result in
+            box.result = result
+            semaphore.signal()
+        }
+        check(semaphore.wait(timeout: .now() + 5) == .success)
+        if case .success(let flushedURL)? = box.result { check(flushedURL == url) } else { check(false) }
+        // Visible immediately, without waiting for the 500 ms timer.
+        let early = try readLog(url)
+        check(early.contains("first"))
+
+        writer.append("second\n")
+        _ = try finishSessionLog(writer)
+        let final = try readLog(url)
+        check(final.contains("first") && final.contains("second"))
+
+        // Flushing a stopped writer is harmless.
+        let after = DispatchSemaphore(value: 0)
+        writer.flush { _ in after.signal() }
+        check(after.wait(timeout: .now() + 5) == .success)
+        try checkLog(url, final)
+    }
+}
+
 // MARK: - Minimal runner
 
 nonisolated(unsafe) var failures = 0
@@ -403,6 +909,15 @@ MainActor.assumeIsolated {
     run("charsetConversion", charsetConversion)
     run("quickConnectParsing", quickConnectParsing)
     run("connectionLogLifecycle", connectionLogLifecycle)
+    run("sessionLogNaming", sessionLogNaming)
+    run("sessionLogRendererBasics", sessionLogRendererBasics)
+    run("sessionLogInitialLineDetection", sessionLogInitialLineDetection)
+    run("sessionLogWriterFormats", sessionLogWriterFormats)
+    run("sessionLogWriterFlushing", sessionLogWriterFlushing)
+    run("sessionLogWriterTimestamps", sessionLogWriterTimestamps)
+    run("sessionLogTextChunking", sessionLogTextChunking)
+    run("sessionLogWriterLargeOutput", sessionLogWriterLargeOutput)
+    run("sessionLogWriterExplicitFlush", sessionLogWriterExplicitFlush)
 }
 print(failures == 0 ? "All checks passed." : "\(failures) check(s) failed.")
 exit(failures == 0 ? 0 : 1)

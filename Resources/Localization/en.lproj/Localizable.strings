@@ -1,2 +1,37 @@
 /* Metcatty — English. Source strings are English, so keys fall back to themselves. */
 "Group (Permissions)" = "Group";
+
+/* MARK: - Session logs */
+"Start Session Log…" = "Start Session Log…";
+"Stop Session Log" = "Stop Session Log";
+"Session Log" = "Session Log";
+"Show in Finder" = "Show in Finder";
+"Open with System Default" = "Open with System Default";
+"Couldn't open the session log." = "Couldn't open the session log.";
+"Couldn't start the session log: %@" = "Couldn't start the session log: %@";
+"Couldn't finish the session log: %@" = "Couldn't finish the session log: %@";
+"Start Session Log" = "Start Session Log";
+"Choose where to save this session's log." = "Choose where to save this session's log.";
+"Start Logging" = "Start Logging";
+"Overwrite session log?" = "Overwrite session log?";
+"“%@” already exists. Choose Overwrite to replace it, or Cancel to keep the existing file." = "“%@” already exists. Choose Overwrite to replace it, or Cancel to keep the existing file.";
+"Overwrite" = "Overwrite";
+"Session Log in Finder" = "Session Log in Finder";
+"Stop recording this session's output" = "Stop recording this session's output";
+"Record this session's output to a file" = "Record this session's output to a file";
+"Recording session log" = "Recording session log";
+"REC" = "REC";
+"Save Folder" = "Save Folder";
+"Browse…" = "Browse…";
+"Open Folder" = "Open Folder";
+"Log Format" = "Log Format";
+"Plain Text (.txt)" = "Plain Text (.txt)";
+"Raw (.log)" = "Raw (.log)";
+"HTML (.html)" = "HTML (.html)";
+"Add timestamps" = "Add timestamps";
+"Reset Folder" = "Reset Folder";
+"Session Logs" = "Session Logs";
+"Session logs record terminal output for troubleshooting and audits. An empty folder uses ~/Documents/Metcatty Logs. Timestamps are added to each line of plain-text and HTML logs; raw logs always keep the unmodified stream." = "Session logs record terminal output for troubleshooting and audits. An empty folder uses ~/Documents/Metcatty Logs. Timestamps are added to each line of plain-text and HTML logs; raw logs always keep the unmodified stream.";
+"Choose Session Log Folder" = "Choose Session Log Folder";
+"Choose" = "Choose";
+"Choose an application to open session logs with." = "Choose an application to open session logs with.";

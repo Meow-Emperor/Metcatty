@@ -32,6 +32,18 @@ struct WorkspaceTabView: View {
                 }
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            if let session = tab.focusedSession { model.toggleSessionLog(for: session) }
+                        } label: {
+                            Label(
+                                LocalizedStringKey(logging ? "Stop Session Log" : "Start Session Log…"),
+                                systemImage: logging ? "record.circle.fill" : "doc.text"
+                            )
+                        }
+                        .help(LocalizedStringKey(logging
+                              ? "Stop recording this session's output"
+                              : "Record this session's output to a file"))
+                        .disabled(tab.focusedSession == nil)
                         Toggle(isOn: Binding(get: { model.broadcastEnabled }, set: { model.broadcastEnabled = $0 })) {
                             Label("Broadcast", systemImage: "dot.radiowaves.left.and.right")
                         }
@@ -54,6 +66,9 @@ struct WorkspaceTabView: View {
         .navigationTitle(tab.title)
         .navigationSubtitle(subtitle)
     }
+
+    /// Focused session is recording (drives the toolbar button and REC badge).
+    private var logging: Bool { tab.focusedSession?.isSessionLogging == true }
 
     private var subtitle: String {
         guard let s = tab.focusedSession else { return "" }
@@ -201,8 +216,30 @@ struct TerminalPane: View {
                     .opacity(hovering ? 1 : 0.5)
                 }
             }
+            .overlay(alignment: .bottomTrailing) { recordingBadge }
             .onHover { hovering = $0 }
             .frame(minWidth: 160, minHeight: 80)
+    }
+
+    /// Small “● REC” pill while the session log records; click stops it.
+    /// Sits in the bottom-right corner and stays out of the text.
+    @ViewBuilder private var recordingBadge: some View {
+        if session.isSessionLogging {
+            Button { model.stopSessionLog(for: session) } label: {
+                HStack(spacing: 4) {
+                    Circle().fill(Color.red).frame(width: 6, height: 6)
+                    Text("REC")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(.regularMaterial, in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(session.lastSessionLogURL?.lastPathComponent ?? String(localized: "Recording session log"))
+            .padding(8)
+            .opacity(hovering ? 1 : 0.55)
+        }
     }
 
     @ViewBuilder private var statusBanner: some View {

@@ -23,6 +23,8 @@ extension AppModel {
         menu.addItem(ActionMenuItem(String(localized: "Find…")) { view.showFindBar() })
         menu.addItem(ActionMenuItem(String(localized: "Clear Screen")) { session.clearScreen() })
         menu.addItem(ActionMenuItem(String(localized: "Save Current Screen…")) { [weak self] in self?.saveScreen(of: session) })
+        menu.addItem(sessionLogToggleItem(for: session))
+        menu.addItem(sessionLogSubmenuItem(for: session))
         menu.addItem(.separator())
         if let tab, tab.root != nil {
             menu.addItem(ActionMenuItem(String(localized: "Split Right")) { [weak self] in self?.split(tab, axis: .horizontal) })
@@ -86,6 +88,48 @@ extension AppModel {
             do { try (text + "\n").write(to: url, atomically: true, encoding: .utf8) } catch { self?.errorMessage = error.localizedDescription }
         }
         if let window = session.terminalView?.window { panel.beginSheetModal(for: window, completionHandler: write) } else { write(panel.runModal()) }
+    }
+
+    /// “Start Session Log…” / “Stop Session Log”, with a check mark while recording.
+    func sessionLogToggleItem(for session: TerminalSession) -> NSMenuItem {
+        let logging = session.isSessionLogging
+        let item = ActionMenuItem(
+            logging ? String(localized: "Stop Session Log") : String(localized: "Start Session Log…"),
+            state: logging ? .on : .off
+        ) { [weak self] in
+            self?.toggleSessionLog(for: session)
+        }
+        if logging {
+            item.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: nil)
+        }
+        return item
+    }
+
+    /// “Session Log” submenu: Open / Show in Finder / Open With… / System Default.
+    /// Only enabled once the session has a log file (recording or recorded).
+    func sessionLogSubmenuItem(for session: TerminalSession) -> NSMenuItem {
+        let available = session.hasSessionLog
+        let item = NSMenuItem(title: String(localized: "Session Log"), action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        submenu.addItem(ActionMenuItem(String(localized: "Open"), enabled: available) { [weak self] in
+            self?.openSessionLog(for: session)
+        })
+        submenu.addItem(ActionMenuItem(String(localized: "Show in Finder"), enabled: available) { [weak self] in
+            self?.revealSessionLog(for: session)
+        })
+        submenu.addItem(ActionMenuItem(String(localized: "Open With…"), enabled: available) { [weak self] in
+            self?.chooseSessionLogApplication(for: session)
+        })
+        submenu.addItem(ActionMenuItem(
+            String(localized: "Open with System Default"),
+            state: sessionLogApplicationName == nil ? .on : .off,
+            enabled: available
+        ) { [weak self] in
+            self?.openSessionLogWithSystemDefault(for: session)
+        })
+        item.submenu = submenu
+        return item
     }
 
     func adjustActiveFontSize(_ delta: CGFloat) { activeTab?.focusedSession?.adjustFontSize(by: delta) }

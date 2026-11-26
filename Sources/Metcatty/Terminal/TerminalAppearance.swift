@@ -136,6 +136,50 @@ final class AppSettings {
     var confirmMultilinePaste: Bool { didSet { defaults.set(confirmMultilinePaste, forKey: "terminal.confirmMultilinePaste") } }
     var showComposeBar: Bool { didSet { defaults.set(showComposeBar, forKey: "terminal.showComposeBar") } }
 
+    // MARK: Session logs
+    /// Where the save panel starts. Empty = ``defaultSessionLogDirectory``
+    /// (`~/Documents/Metcatty Logs`).
+    var sessionLogDirectory: String { didSet { defaults.set(sessionLogDirectory, forKey: "sessionLog.directory") } }
+    /// File format of a new session log (Netcatty `settings.sessionLogs.format`).
+    var sessionLogFormat: SessionLogFormat {
+        didSet { defaults.set(sessionLogFormat.rawValue, forKey: "sessionLog.format") }
+    }
+    /// Prefix every txt/html line with its local arrival time.
+    var sessionLogTimestamps: Bool { didSet { defaults.set(sessionLogTimestamps, forKey: "sessionLog.timestamps") } }
+    /// Bundle path of the application chosen with “Open With…” (nil = system default).
+    var sessionLogApplicationPath: String? {
+        didSet { defaults.set(sessionLogApplicationPath, forKey: "sessionLog.applicationPath") }
+    }
+
+    /// Folder the save panel offers when ``sessionLogDirectory`` is empty.
+    static var defaultSessionLogDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Documents", isDirectory: true)
+            .appendingPathComponent("Metcatty Logs", isDirectory: true)
+    }
+
+    /// Resolved log folder: the configured one, else the default, creating it
+    /// when needed. Falls back to the home folder if it cannot be created.
+    static func resolvedSessionLogDirectory(_ configured: String) -> URL {
+        let trimmed = configured.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            let fallback = defaultSessionLogDirectory
+            try? FileManager.default.createDirectory(at: fallback, withIntermediateDirectories: true)
+            return FileManager.default.fileExists(atPath: fallback.path)
+                ? fallback
+                : FileManager.default.homeDirectoryForCurrentUser
+        }
+        let url = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath, isDirectory: true)
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return url
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }
+
+    /// The folder the save panel starts in.
+    var sessionLogDirectoryURL: URL { Self.resolvedSessionLogDirectory(sessionLogDirectory) }
+
     // MARK: Connection
     var connectTimeout: Int { didSet { defaults.set(connectTimeout, forKey: "ssh.connectTimeout") } }
     var keepaliveInterval: Int { didSet { defaults.set(keepaliveInterval, forKey: "ssh.keepaliveInterval") } }
@@ -195,6 +239,10 @@ final class AppSettings {
         copyOnSelect = d.bool(forKey: "terminal.copyOnSelect")
         confirmMultilinePaste = d.object(forKey: "terminal.confirmMultilinePaste") as? Bool ?? true
         showComposeBar = d.bool(forKey: "terminal.showComposeBar")
+        sessionLogDirectory = d.string(forKey: "sessionLog.directory") ?? ""
+        sessionLogFormat = d.string(forKey: "sessionLog.format").flatMap(SessionLogFormat.init(rawValue:)) ?? .txt
+        sessionLogTimestamps = d.bool(forKey: "sessionLog.timestamps")
+        sessionLogApplicationPath = d.string(forKey: "sessionLog.applicationPath")
         let ct = d.integer(forKey: "ssh.connectTimeout")
         connectTimeout = ct > 0 ? ct : 20
         keepaliveInterval = d.object(forKey: "ssh.keepaliveInterval") as? Int ?? 30

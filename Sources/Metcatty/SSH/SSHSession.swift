@@ -47,6 +47,7 @@ final class SSHSession: TerminalSession {
 
     override func close() {
         userClosed = true
+        super.close() // flushes the session log before the transport is torn down
         reconnectTask?.cancel()
         runTask?.cancel()
         let conn = connection
@@ -116,6 +117,8 @@ final class SSHSession: TerminalSession {
             status = .closed(String(localized: "Connection closed"))
             if let logId { logs?.closed(logId, message: String(localized: "Session ended")) }
             feedNotice("\r\n\u{1b}[2m— \(String(localized: "connection closed")) —\u{1b}[0m\r\n")
+            // The remote shell ended: nothing will be appended any more.
+            stopSessionLog()
             if !userClosed { onShellExit?(self) }
         } catch is CancellationError {
             writer = nil
@@ -129,9 +132,13 @@ final class SSHSession: TerminalSession {
             feedNotice("\r\n\u{1b}[31m✖ \(message)\u{1b}[0m\r\n")
             let chain = connectedThisRun || reconnectAttempt > 0
             if chain, !userClosed, settings.autoReconnect, reconnectAttempt < settings.autoReconnectAttempts {
+                // The log keeps running across an automatic reconnect: it is one
+                // continuous session log, exactly like Netcatty's manual log.
                 scheduleAutoReconnect(after: message)
             } else {
                 status = .failed(message)
+                // Nothing will be appended after this point.
+                stopSessionLog()
             }
         }
         await connection?.close()

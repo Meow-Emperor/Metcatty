@@ -243,6 +243,38 @@ private struct TerminalSettingsTab: View {
                 Text("Patterns are case-insensitive regular expressions. Text already colored by programs and full-screen apps (vim, htop…) is left untouched.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section {
+                HStack(alignment: .firstTextBaseline) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save Folder")
+                        Text(verbatim: savedLogDirectoryPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("Browse…") { chooseSessionLogDirectory() }
+                    Button("Open Folder") { openSessionLogFolder() }
+                }
+                Picker("Log Format", selection: $s.sessionLogFormat) {
+                    ForEach(SessionLogFormat.allCases, id: \.self) { format in
+                        Text(format.settingTitle).tag(format)
+                    }
+                }
+                Toggle("Add timestamps", isOn: $s.sessionLogTimestamps)
+                    .disabled(s.sessionLogFormat == .raw)
+                HStack {
+                    Spacer()
+                    Button("Reset Folder") { s.sessionLogDirectory = "" }
+                        .disabled(s.sessionLogDirectory.isEmpty)
+                }
+            } header: {
+                Text("Session Logs")
+            } footer: {
+                Text("Session logs record terminal output for troubleshooting and audits. An empty folder uses ~/Documents/Metcatty Logs. Timestamps are added to each line of plain-text and HTML logs; raw logs always keep the unmodified stream.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .sheet(item: $editingRule) { rule in
@@ -253,6 +285,56 @@ private struct TerminalSettingsTab: View {
                     model.settings.keywordRules.append(saved)
                 }
             }
+        }
+    }
+
+    // MARK: Session logs
+
+    /// Folder shown in the settings row (the documented default when unset).
+    /// Purely informational: the real folder is created when it is used.
+    private var savedLogDirectoryPath: String {
+        let configured = model.settings.sessionLogDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        return configured.isEmpty ? "~/Documents/Metcatty Logs" : (configured as NSString).expandingTildeInPath
+    }
+
+    private func chooseSessionLogDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = String(localized: "Choose Session Log Folder")
+        panel.prompt = String(localized: "Choose")
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = model.settings.sessionLogDirectoryURL
+        let handler: (NSApplication.ModalResponse) -> Void = { response in
+            guard response == .OK, let url = panel.url else { return }
+            model.settings.sessionLogDirectory = url.path
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: handler)
+        } else {
+            handler(panel.runModal())
+        }
+    }
+
+    private func openSessionLogFolder() {
+        let url = model.settings.sessionLogDirectoryURL
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(url)
+        }
+    }
+}
+
+extension SessionLogFormat {
+    /// Title used by the settings Picker (“Plain Text (.txt)” …).
+    var settingTitle: LocalizedStringKey {
+        switch self {
+        case .txt: "Plain Text (.txt)"
+        case .raw: "Raw (.log)"
+        case .html: "HTML (.html)"
         }
     }
 }

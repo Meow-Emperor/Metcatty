@@ -11,6 +11,7 @@
 | 本地终端 | 多标签（侧边栏 Sessions）、任意嵌套的左右或上下分屏，登录 shell，支持 OSC 7 目录追踪与窗口标题 |
 | 终端增强 | 输入栏（Compose Bar）、向标签内所有面板广播输入、查找（⌘F / ⌘G）、保存当前屏幕、字号缩放、关键词高亮（正则规则可自定义）、字符编码切换（iconv，GBK / Big5 / Shift_JIS 等）、多行粘贴确认、选中即复制、右键菜单 |
 | 会话 | 启动时恢复上次的会话；标签可拖出为独立窗口再移回；⌘K 快速连接 / 切换（可直接输入 `user@host:port`）；断线自动重连（2/4/8/16/30 秒退避）；连接日志 |
+| 会话日志 | 手动开始 / 停止（右键菜单、工具栏、⌥⌘L），录制时面板右下角显示「● REC」。三种格式：纯文本 `.txt`、原始流 `.log`（保留转义序列）、`.html`（保留颜色，可直接用浏览器打开）。txt / html 按屏幕最终内容渲染：`\r` 覆盖、`ESC[K` 擦除都会生效，vim / less 等全屏程序的画面不写入日志；可为每行加时间戳（仅 txt / html）。日志在后台队列写入，自动重连期间持续记录，关闭面板或退出应用时自动收尾。可打开、在访达中显示、「打开方式…」（记住所选应用）或用系统默认应用打开。默认目录 `~/Documents/Metcatty Logs`，可在 设置 → 终端 → 会话日志 中修改 |
 | SSH 认证 | 公钥（OpenSSH 格式的 Ed25519 / ECDSA P-256/384/521 / RSA，含 bcrypt + AES-CTR/CBC/GCM 加密私钥；PEM、PKCS#8；PuTTY `.ppk` v2/v3）。RSA 使用 rsa-sha2-512 签名，兼容默认禁用 SHA-1 的 OpenSSH 8.8+；勾选「旧算法」后回退到 `ssh-rsa`。OpenSSH 用户证书（`*-cert.pub`，Ed25519 / ECDSA）。ssh-agent（`SSH_AUTH_SOCK`，签名在后台线程完成，兼容 1Password、Secretive 等需要确认的 agent）。密码、keyboard-interactive（RFC 4256），可用主机的 TOTP 密钥自动填写验证码。身份（Identity）、分组默认值继承 |
 | SSH 连接 | 多级跳板机链、HTTP CONNECT / SOCKS5 代理（支持用户名和密码）、ProxyCommand（`%h` / `%p`）、keepalive@openssh.com 保活（连续 3 次无响应视为断线）、known_hosts（首次信任 TOFU，指纹变化时告警）、启动命令、环境变量、旧算法兼容。连接超时只计网络时间，等待用户输入密码、验证码或确认主机密钥的时间不计入 |
 | Vault | 分组树、搜索、置顶、多选连接、主机编辑器、密钥生成与导入（可附带证书）、身份、代码片段（一键发送到当前终端）、Known Hosts 管理 |
@@ -35,7 +36,7 @@ scripts/bundle.sh              # release 构建并打包为 build/Metcatty.app�
 open build/Metcatty.app
 ```
 
-快捷键：⌘T 本地终端 · ⌘N 新主机 · ⌘K 快速连接 · ⌘D 向右分屏 · ⇧⌘D 向下分屏 · ⌘W 关闭面板 · ⇧⌘] / ⇧⌘[ 切换标签 · ⇧⌘R 重连 · ⌘F / ⌘G / ⇧⌘G 查找 · ⌘+ / ⌘- / ⌘0 字号 · ⌥⌘B 广播输入 · ⇧⌘E 输入栏 · ⇧⌘K 清屏 · ⇧⌘S 保存屏幕 · ⌥⌘I Catty Agent
+快捷键：⌘T 本地终端 · ⌘N 新主机 · ⌘K 快速连接 · ⌘D 向右分屏 · ⇧⌘D 向下分屏 · ⌘W 关闭面板 · ⇧⌘] / ⇧⌘[ 切换标签 · ⇧⌘R 重连 · ⌘F / ⌘G / ⇧⌘G 查找 · ⌘+ / ⌘- / ⌘0 字号 · ⌥⌘B 广播输入 · ⇧⌘E 输入栏 · ⇧⌘K 清屏 · ⇧⌘S 保存屏幕 · ⌥⌘L 开始 / 停止会话日志 · ⌥⌘I Catty Agent
 
 ## 目录结构
 
@@ -48,6 +49,7 @@ Sources/
     GroupTree.swift        分组树
     NetcattyImporter.swift 备份导入 + Electron safeStorage 解密
     TOTP.swift / KeywordHighlight.swift / TerminalCharset.swift / QuickConnect.swift / ConnectionLog.swift
+    SessionLog*.swift / TerminalTextRenderer.swift  会话日志：命名、写入器（后台队列 + 节流快照）、终端文本渲染、HTML 模板
     AIClient.swift         OpenAI 兼容 Chat Completions + tools
   Metcatty/              SwiftUI 应用
     App/       入口、主窗口、侧边栏、设置、快速切换、独立标签窗口、提示框、Touch ID 锁
@@ -72,7 +74,8 @@ scripts/                 bundle.sh、gen-themes.py
 
 - 主机等非敏感数据：`~/Library/Application Support/Metcatty/vault.json`（权限 0600）
 - 敏感数据：钥匙串 → 服务名 `app.metcatty.vault`
-- 偏好设置：`UserDefaults`（终端主题、字体、AI 地址与模型等）
+- 偏好设置：`UserDefaults`（终端主题、字体、AI 地址与模型、会话日志目录与格式等）
+- 会话日志：默认 `~/Documents/Metcatty Logs`（每次开始时可在保存面板中另选位置）
 
 ## 与 Command Line Tools 相关的已知限制
 

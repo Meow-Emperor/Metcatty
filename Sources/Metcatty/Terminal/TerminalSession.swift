@@ -41,6 +41,16 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
     var charset: String? { didSet { rebuildCodecs() } }
     /// Font size override set with ⌘+ / ⌘− (nil = appearance default).
     var zoomedFontSize: CGFloat?
+    /// Active session-log writer; nil while not recording. Observable so the
+    /// toolbar / REC badge follow the state.
+    var sessionLog: SessionLogWriter?
+    /// File of the current (or most recent) session log — the target of
+    /// Open / Show in Finder and the “has a log” gate in the menus.
+    var lastSessionLogURL: URL?
+    /// Last write error reported by the writer (or why starting failed).
+    var sessionLogError: String?
+    /// Keeps a character split across two transport chunks out of the log.
+    @ObservationIgnored var sessionLogChunker = SessionLogTextChunker()
     @ObservationIgnored let settings: AppSettings
     @ObservationIgnored var terminalView: MetTerminalView!
     @ObservationIgnored private(set) var appearance: TerminalAppearance
@@ -71,7 +81,8 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
 
     var isLocal: Bool { true }
     func start() {}
-    func close() {}
+    /// Ends the session; the log is flushed synchronously so nothing is lost.
+    func close() { stopSessionLogSynchronously() }
 
     /// Executes a non-interactive command on the session's machine (used by
     /// the AI agent); output is captured instead of shown in the terminal.
@@ -89,6 +100,9 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
         guard let view = terminalView else { return }
         var data: [UInt8]
         if let decoder { data = decoder.convert(bytes) } else { data = Array(bytes) }
+        // Session log: UTF-8 decoded text, before the keyword highlighter adds
+        // its own escape sequences.
+        appendToSessionLog(data)
         if let highlighter { data = highlighter.process(data[...]) }
         view.feed(byteArray: data[...])
     }
@@ -181,6 +195,130 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
         terminalView?.clearScrollback()
         terminalView?.feed(text: "\u{1b}[H\u{1b}[2J")
         deliverInput([0x0C][...]) // Ctrl-L: let the shell redraw its prompt
+    }
+
+    // MARK: Session log
+
+    var isSessionLogging: Bool { sessionLog != nil }
+
+    /// A log file exists for this session (recording now, or recorded earlier).
+    var hasSessionLog: Bool { isSessionLogging || lastSessionLogURL != nil }
+
+    /// True while a full-screen program (vim, less, htop) owns the screen.
+    var isAlternateScreenActive: Bool {
+        terminalView?.terminalInputStateSnapshot()?.isAlternateBuffer ?? false
+    }
+
+    /// The prompt already on screen when recording starts; seeded into the log
+    /// because it was printed before the stream was attached.
+    func sessionLogInitialLine() -> String {
+        guard let view = terminalView,
+              let snapshot = view.terminalContentSnapshot(region: .history(maximumScrollbackRows: 200)),
+              let baseRow = snapshot.rows.first?.absoluteRow else { return "" }
+        var texts = snapshot.rows.map(\.text)
+        let cursorY = min(max(snapshot.cursorRow - baseRow, 0), texts.count - 1)
+        // `text` is right-trimmed; put the cursor's trailing spaces back so the
+        // prompt detector still sees the whitespace after `$` / `#`.
+        if texts[cursorY].count < snapshot.cursorColumn {
+            texts[cursorY] += String(repeating: " ", count: snapshot.cursorColumn - texts[cursorY].count)
+        }
+        let rows = zip(texts, snapshot.rows).map { SessionLogInitialLine.Row(text: $0.0, isWrapped: $0.1.isWrapped) }
+        return SessionLogInitialLine.detect(.init(
+            rows: rows,
+            cursorX: snapshot.cursorColumn,
+            cursorY: cursorY,
+            isAlternate: snapshot.bufferKind == .alt
+        ))
+    }
+
+    /// Starts recording to `url`. The prompt and alternate-screen state are
+    /// sampled here, so this must run *after* the save panel has closed.
+    /// Returns without touching anything when a log is already running.
+    func startSessionLog(
+        at url: URL,
+        format: SessionLogFormat? = nil,
+        timestamps: Bool? = nil
+    ) throws {
+        guard sessionLog == nil else { return }
+        let writer = try SessionLogWriter(
+            fileURL: url,
+            format: format ?? settings.sessionLogFormat,
+            hostLabel: title,
+            startTime: Date(),
+            timestampsEnabled: timestamps ?? settings.sessionLogTimestamps,
+            initialLine: sessionLogInitialLine(),
+            alternateScreenActive: isAlternateScreenActive
+        )
+        sessionLogChunker = SessionLogTextChunker()
+        sessionLogError = nil
+        lastSessionLogURL = url
+        sessionLog = writer
+    }
+
+    /// Stops recording; the final snapshot is written on the writer's queue and
+    /// `completion` runs back on the main actor.
+    func stopSessionLog(completion: (@MainActor @Sendable (Result<URL, Error>) -> Void)? = nil) {
+        guard let writer = sessionLog else {
+            if let url = lastSessionLogURL { completion?(.success(url)) }
+            return
+        }
+        sessionLog = nil
+        let tail = sessionLogChunker.flush()
+        if !tail.isEmpty { writer.append(tail) }
+        let url = writer.fileURL
+        writer.stop { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.lastSessionLogURL = url
+                case .failure(let error):
+                    self.sessionLogError = error.localizedDescription
+                }
+                completion?(result)
+            }
+        }
+    }
+
+    /// Writes everything received so far to disk before the log is opened
+    /// (Netcatty `prepareSessionLog`); `completion` runs on the main actor.
+    /// Without a running writer the file is already complete.
+    func prepareSessionLog(completion: @escaping @MainActor @Sendable (Result<URL, Error>) -> Void) {
+        guard let writer = sessionLog else {
+            if let url = lastSessionLogURL { completion(.success(url)) }
+            return
+        }
+        writer.flush { result in
+            Task { @MainActor in completion(result) }
+        }
+    }
+
+    /// Blocks (bounded) until the final snapshot is on disk — used when the
+    /// pane, the tab or the app is going away and nothing may be lost.
+    func stopSessionLogSynchronously(timeout: TimeInterval = 2) {
+        guard let writer = sessionLog else { return }
+        sessionLog = nil
+        let tail = sessionLogChunker.flush()
+        if !tail.isEmpty { writer.append(tail) }
+        lastSessionLogURL = writer.fileURL
+        let semaphore = DispatchSemaphore(value: 0)
+        writer.stop { [weak self] result in
+            if case .failure(let error) = result {
+                let message = error.localizedDescription
+                Task { @MainActor in self?.sessionLogError = message }
+            }
+            semaphore.signal()
+        }
+        _ = semaphore.wait(timeout: .now() + timeout)
+    }
+
+    /// Hands the decoded bytes to the writer as text. A chunk that ends inside a
+    /// multi-byte character keeps its tail for the next call, so no replacement
+    /// characters ever reach the log.
+    private func appendToSessionLog(_ data: [UInt8]) {
+        guard let writer = sessionLog, !data.isEmpty else { return }
+        let text = sessionLogChunker.consume(data)
+        if !text.isEmpty { writer.append(text) }
     }
 
     func focus() {
@@ -306,6 +444,7 @@ final class LocalSession: TerminalSession {
 
     override func close() {
         userClosed = true
+        super.close() // flushes the session log before the shell goes away
         if process.running { process.terminate() }
         status = .closed(nil)
     }
@@ -324,6 +463,7 @@ final class LocalSession: TerminalSession {
 
     fileprivate func processExited(_ exitCode: Int32?) {
         guard !userClosed else { return }
+        stopSessionLog()
         status = .closed(exitCode.map { String(localized: "Process exited with code \(Int($0))") })
         onShellExit?(self)
     }
