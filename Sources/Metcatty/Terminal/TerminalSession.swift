@@ -405,18 +405,22 @@ final class LocalSession: TerminalSession {
     let shell: String
     let startDirectory: String?
     let startupCommand: String?
-    private let bridge = LocalProcessBridge()
-    private var process: LocalProcess!
+    private let bridge: LocalProcessBridge
+    /// Created before `super.init`: the base initializer applies the appearance,
+    /// and the font change makes SwiftTerm call `terminalResized` right away.
+    private let process: LocalProcess
     private var userClosed = false
 
     init(host: Host?, settings: AppSettings, appearance: TerminalAppearance, startDirectory: String? = nil) {
         shell = host?.localShell ?? ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh"
         self.startDirectory = startDirectory ?? host?.localStartDir
         startupCommand = host?.startupCommand
+        let bridge = LocalProcessBridge()
+        self.bridge = bridge
+        process = LocalProcess(delegate: bridge, dispatchQueue: .main)
         super.init(title: host?.displayName ?? String(localized: "Local"), hostId: host?.id, settings: settings, appearance: appearance)
         terminalView.resolvesLinksAgainstShellDirectory = true
         bridge.session = self
-        process = LocalProcess(delegate: bridge, dispatchQueue: .main)
     }
 
     override func start() {

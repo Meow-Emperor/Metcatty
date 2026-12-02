@@ -19,7 +19,7 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Metcatty"
 
-# App icon (from Netcatty's icon.png) → AppIcon.icns
+# App icon (Resources/icon.png, 1024×1024 with alpha) → AppIcon.icns
 if [ -f Resources/icon.png ]; then
   ICONSET="$(mktemp -d)/AppIcon.iconset"
   mkdir -p "$ICONSET"
