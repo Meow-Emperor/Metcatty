@@ -1,0 +1,168 @@
+# Build Metcatty.app (universal: arm64 + x86_64) and publish it to GitHub Releases.
+#
+# Triggers:
+#   - push a tag like v0.2.0 / v0.2.0-beta.1   →  git tag v0.2.0 && git push origin v0.2.0
+#   - Actions → Release → Run workflow, enter a tag (created on the selected
+#     branch's commit if it does not exist yet)
+#
+# Tags containing "-" (v0.2.0-beta.1) are published as pre-releases.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, e.g. v0.2.0 (created on the selected branch if missing)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & publish
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Tag '$TAG' is not a version tag like v1.2.3 or v1.2.3-beta.1"
+            exit 1
+          fi
+          VERSION="${TAG#v}"            # 1.2.3-beta.1
+          SHORT="${VERSION%%-*}"        # 1.2.3  (CFBundleShortVersionString must be numeric)
+          PRERELEASE=false
+          [[ "$VERSION" == *-* ]] && PRERELEASE=true
+          {
+            echo "version=$VERSION"
+            echo "short=$SHORT"
+            echo "prerelease=$PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG version=$VERSION short=$SHORT build=$GITHUB_RUN_NUMBER prerelease=$PRERELEASE"
+
+      - name: Select newest stable Xcode
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null \
+            | grep -viE 'beta|release_candidate|_rc' | sort -V | tail -1 || true)"
+          if [ -n "$XCODE" ]; then
+            sudo xcode-select -s "$XCODE/Contents/Developer"
+          fi
+          xcode-select -p
+          swift --version
+
+      - name: Cache SwiftPM
+        uses: actions/cache@v4
+        with:
+          path: |
+            .build/repositories
+            .build/checkouts
+          key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved', 'Vendor/**/Package.swift') }}
+          restore-keys: spm-${{ runner.os }}-
+
+      - name: Resolve packages
+        run: swift package resolve
+
+      - name: Core checks
+        run: swift run core-checks
+
+      - name: Build universal Metcatty.app
+        env:
+          METCATTY_VERSION: ${{ steps.version.outputs.short }}
+          METCATTY_BUILD: ${{ github.run_number }}
+          METCATTY_ARCHS: "arm64 x86_64"
+        run: scripts/bundle.sh release
+
+      - name: Verify bundle
+        run: |
+          lipo -info build/Metcatty.app/Contents/MacOS/Metcatty
+          lipo build/Metcatty.app/Contents/MacOS/Metcatty -verify_arch arm64 x86_64
+          codesign --verify --deep --strict --verbose=2 build/Metcatty.app
+          plutil -p build/Metcatty.app/Contents/Info.plist | grep -E 'CFBundle(ShortVersionString|Version)'
+
+      - name: Package zip & dmg
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          BASE="Metcatty-${VERSION}-macOS-universal"
+
+          # zip (ditto keeps the bundle's symlinks, xattrs and signature intact)
+          ditto -c -k --sequesterRsrc --keepParent build/Metcatty.app "dist/${BASE}.zip"
+
+          # dmg with an /Applications shortcut for drag-to-install
+          STAGE="$(mktemp -d)/Metcatty"
+          mkdir -p "$STAGE"
+          cp -R build/Metcatty.app "$STAGE/"
+          ln -s /Applications "$STAGE/Applications"
+          # hdiutil occasionally fails with "Resource busy" on hosted runners — retry.
+          for i in 1 2 3 4 5; do
+            if hdiutil create -volname "Metcatty ${VERSION}" -srcfolder "$STAGE" \
+                 -fs HFS+ -format UDZO -ov "dist/${BASE}.dmg"; then
+              break
+            fi
+            [ "$i" -eq 5 ] && exit 1
+            echo "hdiutil failed, retrying ($i)…"; sleep 5
+          done
+
+          (cd dist && shasum -a 256 *.zip *.dmg > SHA256SUMS.txt)
+          ls -lh dist
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Metcatty-${{ steps.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<EOF
+          ## 安装 / Install
+
+          - 下载 \`Metcatty-${VERSION}-macOS-universal.dmg\`，把 Metcatty 拖进「应用程序」；或下载 zip 解压。
+          - 通用二进制（Apple Silicon + Intel），需要 **macOS 15 或更新版本**。
+          - 应用只做了 ad-hoc 签名、没有经过 Apple 公证。首次打开如果提示「已损坏」或「无法验证开发者」，执行：
+
+            \`\`\`sh
+            xattr -dr com.apple.quarantine /Applications/Metcatty.app
+            \`\`\`
+
+            或在「系统设置 → 隐私与安全性」里点「仍要打开」。
+          - 校验：\`shasum -a 256 -c SHA256SUMS.txt\`
+          EOF
+
+          FLAGS=()
+          [ "$PRERELEASE" = "true" ] && FLAGS+=(--prerelease)
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists — replacing assets"
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "Metcatty ${VERSION}" \
+              --notes-file release-notes.md \
+              --generate-notes \
+              ${FLAGS[@]+"${FLAGS[@]}"}
+          fi

@@ -36,6 +36,18 @@ scripts/bundle.sh              # release 构建并打包为 build/Metcatty.app�
 open build/Metcatty.app
 ```
 
+`scripts/bundle.sh` 可用环境变量：`METCATTY_VERSION`（版本号，默认 0.1.0）、`METCATTY_BUILD`（构建号）、`METCATTY_ARCHS="arm64 x86_64"`（分别构建后用 lipo 合成通用二进制，默认只构建本机架构）。
+
+## 发布
+
+`.github/workflows/release.yml` 会在 GitHub Actions（macOS runner）上自动构建通用版 `Metcatty.app`，打包成 `.dmg` 和 `.zip`，附上 `SHA256SUMS.txt`，再发布到 Releases：
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0     # 推送版本 tag 即触发
+```
+
+也可以在 Actions → Release → Run workflow 手动运行，填写 tag（不存在时会建在所选分支的最新提交上）。带 `-` 的 tag（如 `v0.2.0-beta.1`）发布为预发布版。应用只做了 ad-hoc 签名、没有公证，首次打开可能需要 `xattr -dr com.apple.quarantine /Applications/Metcatty.app`。
+
 快捷键：⌘T 本地终端 · ⌘N 新主机 · ⌘K 快速连接 · ⌘D 向右分屏 · ⇧⌘D 向下分屏 · ⌘W 关闭面板 · ⇧⌘] / ⇧⌘[ 切换标签 · ⇧⌘R 重连 · ⌘F / ⌘G / ⇧⌘G 查找 · ⌘+ / ⌘- / ⌘0 字号 · ⌥⌘B 广播输入 · ⇧⌘E 输入栏 · ⇧⌘K 清屏 · ⇧⌘S 保存屏幕 · ⌥⌘L 开始 / 停止会话日志 · ⌥⌘I Catty Agent
 
 ## 目录结构
@@ -66,6 +78,7 @@ Vendor/
                   rsa-sha2 认证算法名、可发送任意全局请求（keepalive）
 Tests/CoreChecks/        `swift run core-checks`
 scripts/                 bundle.sh、gen-themes.py
+.github/workflows/       release.yml（打 tag 自动发布 Releases）
 ```
 
 被修改的上游文件都在文件头标注了 “Modified for Metcatty”。

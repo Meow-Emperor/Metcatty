@@ -2,16 +2,51 @@
 # Build Metcatty.app from the SwiftPM executable.
 #   scripts/bundle.sh            # release build → build/Metcatty.app
 #   scripts/bundle.sh debug      # debug build
+# Environment:
+#   METCATTY_VERSION="1.2.3"            # CFBundleShortVersionString (default 0.1.0)
+#   METCATTY_BUILD="42"                 # CFBundleVersion (default = METCATTY_VERSION)
+#   METCATTY_ARCHS="arm64 x86_64"       # build per arch and lipo into a universal
+#                                       # binary (default: host arch only)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 CONFIG="${1:-release}"
 APP="build/Metcatty.app"
 VERSION="${METCATTY_VERSION:-0.1.0}"
+BUILD_NUMBER="${METCATTY_BUILD:-$VERSION}"
+ARCHS="${METCATTY_ARCHS:-}"
 
-echo "▸ swift build -c $CONFIG"
-swift build -c "$CONFIG" --product Metcatty 2>&1 | grep -vE "^warning: '" | grep -E "error|warning: .*Sources/Metcatty|Compiling Metcatty|Build complete" || true
-BIN="$(swift build -c "$CONFIG" --show-bin-path 2>/dev/null | tail -1)/Metcatty"
+# swift build with filtered output; fails loudly (full log) on a build error.
+swift_build() {
+  local log status=0
+  log="$(mktemp)"
+  swift build -c "$CONFIG" --product Metcatty "$@" >"$log" 2>&1 || status=$?
+  if [ "$status" -ne 0 ]; then
+    cat "$log"
+    echo "✖ swift build failed ($status)"
+    exit "$status"
+  fi
+  grep -vE "^warning: '" "$log" | grep -E "error|warning: .*Sources/Metcatty|Compiling Metcatty|Build complete" || true
+}
+
+if [ -z "$ARCHS" ]; then
+  echo "▸ swift build -c $CONFIG"
+  swift_build
+  BIN="$(swift build -c "$CONFIG" --show-bin-path 2>/dev/null | tail -1)/Metcatty"
+else
+  SLICES=()
+  for ARCH in $ARCHS; do
+    TRIPLE="$ARCH-apple-macosx15.0"
+    echo "▸ swift build -c $CONFIG --triple $TRIPLE"
+    swift_build --triple "$TRIPLE"
+    SLICES+=("$(swift build -c "$CONFIG" --triple "$TRIPLE" --show-bin-path 2>/dev/null | tail -1)/Metcatty")
+  done
+  mkdir -p build
+  BIN="build/Metcatty-bin"
+  echo "▸ lipo ${ARCHS}"
+  lipo -create "${SLICES[@]}" -output "$BIN"
+  lipo -info "$BIN"
+fi
 [ -x "$BIN" ] || { echo "✖ binary not found: $BIN"; exit 1; }
 
 echo "▸ assembling $APP"
@@ -44,7 +79,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleExecutable</key><string>Metcatty</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-  <key>CFBundleVersion</key><string>${VERSION}</string>
+  <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleLocalizations</key>
