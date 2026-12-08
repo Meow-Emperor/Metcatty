@@ -1,9 +1,11 @@
-# Build Metcatty.app (universal: arm64 + x86_64) and publish it to GitHub Releases.
+# Build Metcatty.app for Apple Silicon (arm64) and Intel (x86_64) as two
+# separate drag-to-install DMGs and publish them to GitHub Releases.
 #
 # Triggers:
 #   - push a tag like v0.2.0 / v0.2.0-beta.1   →  git tag v0.2.0 && git push origin v0.2.0
 #   - Actions → Release → Run workflow, enter a tag (created on the selected
-#     branch's commit if it does not exist yet)
+#     branch's commit if it does not exist yet; an existing release gets its
+#     assets and notes replaced)
 #
 # Tags containing "-" (v0.2.0-beta.1) are published as pre-releases.
 name: Release
@@ -25,17 +27,18 @@ concurrency:
   group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
-jobs:
-  release:
-    name: Build & publish
-    runs-on: macos-26
-    timeout-minutes: 90
-    env:
-      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
+jobs:
+  prepare:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      short: ${{ steps.version.outputs.short }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
       - name: Resolve version
         id: version
         run: |
@@ -54,6 +57,22 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "tag=$TAG version=$VERSION short=$SHORT build=$GITHUB_RUN_NUMBER prerelease=$PRERELEASE"
 
+  build:
+    name: Build ${{ matrix.arch }}
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        arch: [arm64, x86_64]
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Select newest stable Xcode
         run: |
           XCODE="$(ls -d /Applications/Xcode_*.app 2>/dev/null \
@@ -70,95 +89,116 @@ jobs:
           path: |
             .build/repositories
             .build/checkouts
-          key: spm-${{ runner.os }}-${{ hashFiles('Package.resolved', 'Vendor/**/Package.swift') }}
-          restore-keys: spm-${{ runner.os }}-
+          key: spm-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('Package.resolved', 'Vendor/**/Package.swift') }}
+          restore-keys: spm-${{ runner.os }}-${{ matrix.arch }}-
 
       - name: Resolve packages
         run: swift package resolve
 
       - name: Core checks
+        if: matrix.arch == 'arm64'
         run: swift run core-checks
 
-      - name: Build universal Metcatty.app
+      - name: Build Metcatty.app (${{ matrix.arch }})
         env:
-          METCATTY_VERSION: ${{ steps.version.outputs.short }}
+          METCATTY_VERSION: ${{ needs.prepare.outputs.short }}
           METCATTY_BUILD: ${{ github.run_number }}
-          METCATTY_ARCHS: "arm64 x86_64"
+          METCATTY_ARCHS: ${{ matrix.arch }}
         run: scripts/bundle.sh release
 
       - name: Verify bundle
         run: |
-          lipo -info build/Metcatty.app/Contents/MacOS/Metcatty
-          lipo build/Metcatty.app/Contents/MacOS/Metcatty -verify_arch arm64 x86_64
+          BIN=build/Metcatty.app/Contents/MacOS/Metcatty
+          ARCHS_FOUND="$(lipo -archs "$BIN")"
+          echo "archs: $ARCHS_FOUND"
+          if [ "$ARCHS_FOUND" != "$ARCH" ]; then
+            echo "::error::expected only $ARCH, got '$ARCHS_FOUND'"
+            exit 1
+          fi
           codesign --verify --deep --strict --verbose=2 build/Metcatty.app
           plutil -p build/Metcatty.app/Contents/Info.plist | grep -E 'CFBundle(ShortVersionString|Version)'
 
-      - name: Package zip & dmg
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          BASE="Metcatty-${VERSION}-macOS-universal"
+      - name: Make DMG
+        run: scripts/make-dmg.sh build/Metcatty.app "dist/Metcatty-${VERSION}-${ARCH}.dmg" Metcatty
 
-          # zip (ditto keeps the bundle's symlinks, xattrs and signature intact)
-          ditto -c -k --sequesterRsrc --keepParent build/Metcatty.app "dist/${BASE}.zip"
-
-          # dmg with an /Applications shortcut for drag-to-install
-          STAGE="$(mktemp -d)/Metcatty"
-          mkdir -p "$STAGE"
-          cp -R build/Metcatty.app "$STAGE/"
-          ln -s /Applications "$STAGE/Applications"
-          # hdiutil occasionally fails with "Resource busy" on hosted runners — retry.
-          for i in 1 2 3 4 5; do
-            if hdiutil create -volname "Metcatty ${VERSION}" -srcfolder "$STAGE" \
-                 -fs HFS+ -format UDZO -ov "dist/${BASE}.dmg"; then
-              break
-            fi
-            [ "$i" -eq 5 ] && exit 1
-            echo "hdiutil failed, retrying ($i)…"; sleep 5
-          done
-
-          (cd dist && shasum -a 256 *.zip *.dmg > SHA256SUMS.txt)
-          ls -lh dist
-          cat dist/SHA256SUMS.txt
-
-      - name: Upload workflow artifact
+      - name: Upload DMG
         uses: actions/upload-artifact@v4
         with:
-          name: Metcatty-${{ steps.version.outputs.version }}
-          path: dist/*
+          name: dmg-${{ matrix.arch }}
+          path: dist/*.dmg
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.version.outputs.version }}
-          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - name: Download DMGs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dmg-*
+          merge-multiple: true
+          path: dist
+
+      - name: Checksums
         run: |
-          set -euo pipefail
+          cd dist
+          sha256sum *.dmg > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Release notes
+        run: |
           cat > release-notes.md <<EOF
+          ## 下载哪个？/ Which one?
+
+          | 你的 Mac | 下载 |
+          | --- | --- |
+          | Apple 芯片（M1 / M2 / M3 / M4 …） | \`Metcatty-${VERSION}-arm64.dmg\` |
+          | Intel 处理器 | \`Metcatty-${VERSION}-x86_64.dmg\` |
+
+          不确定的话：点屏幕左上角的苹果菜单 →「关于本机」，显示「芯片 Apple M…」的选 arm64，显示「处理器 Intel…」的选 x86_64。需要 **macOS 15 或更新版本**。
+
           ## 安装 / Install
 
-          - 下载 \`Metcatty-${VERSION}-macOS-universal.dmg\`，把 Metcatty 拖进「应用程序」；或下载 zip 解压。
-          - 通用二进制（Apple Silicon + Intel），需要 **macOS 15 或更新版本**。
-          - 应用只做了 ad-hoc 签名、没有经过 Apple 公证。首次打开如果提示「已损坏」或「无法验证开发者」，执行：
+          1. 双击下载的 dmg，会打开一个安装窗口。
+          2. 按窗口里的箭头，把 **Metcatty** 拖到右边的「应用程序」文件夹。
+          3. 从「启动台」或「应用程序」里打开 Metcatty，之后可以在访达侧边栏推出 dmg。
 
-            \`\`\`sh
-            xattr -dr com.apple.quarantine /Applications/Metcatty.app
-            \`\`\`
+          应用只做了 ad-hoc 签名、没有经过 Apple 公证。首次打开如果提示「已损坏」或「无法验证开发者」，执行：
 
-            或在「系统设置 → 隐私与安全性」里点「仍要打开」。
-          - 校验：\`shasum -a 256 -c SHA256SUMS.txt\`
+          \`\`\`sh
+          xattr -dr com.apple.quarantine /Applications/Metcatty.app
+          \`\`\`
+
+          或在「系统设置 → 隐私与安全性」里点「仍要打开」。
+
+          校验：\`shasum -a 256 -c SHA256SUMS.txt\`
           EOF
+          cat release-notes.md
 
-          FLAGS=()
-          [ "$PRERELEASE" = "true" ] && FLAGS+=(--prerelease)
-
+      - name: Publish
+        run: |
+          set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists — replacing assets"
+            echo "Release $TAG exists — replacing notes and assets"
+            gh release edit "$TAG" --title "Metcatty ${VERSION}" --notes-file release-notes.md
+            # Drop assets from earlier runs that are not part of this build.
+            gh release view "$TAG" --json assets -q '.assets[].name' | while read -r NAME; do
+              if [ -n "$NAME" ] && [ ! -f "dist/$NAME" ]; then
+                echo "  removing stale asset $NAME"
+                gh release delete-asset "$TAG" "$NAME" --yes
+              fi
+            done
             gh release upload "$TAG" dist/* --clobber
           else
+            FLAGS=()
+            [ "$PRERELEASE" = "true" ] && FLAGS+=(--prerelease)
             gh release create "$TAG" dist/* \
               --target "$GITHUB_SHA" \
               --title "Metcatty ${VERSION}" \

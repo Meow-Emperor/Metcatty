@@ -40,13 +40,13 @@ open build/Metcatty.app
 
 ## 发布
 
-`.github/workflows/release.yml` 会在 GitHub Actions（macOS runner）上自动构建通用版 `Metcatty.app`，打包成 `.dmg` 和 `.zip`，附上 `SHA256SUMS.txt`，再发布到 Releases：
+`.github/workflows/release.yml` 会在 GitHub Actions（macOS runner）上分别构建 Apple 芯片（arm64）和 Intel（x86_64）两个版本的 `Metcatty.app`，各打成一个 dmg（双击打开后按箭头把 Metcatty 拖进「应用程序」），附上 `SHA256SUMS.txt`，再发布到 Releases：
 
 ```bash
 git tag v0.2.0 && git push origin v0.2.0     # 推送版本 tag 即触发
 ```
 
-也可以在 Actions → Release → Run workflow 手动运行，填写 tag（不存在时会建在所选分支的最新提交上）。带 `-` 的 tag（如 `v0.2.0-beta.1`）发布为预发布版。应用只做了 ad-hoc 签名、没有公证，首次打开可能需要 `xattr -dr com.apple.quarantine /Applications/Metcatty.app`。
+也可以在 Actions → Release → Run workflow 手动运行，填写 tag（不存在时会建在所选分支的最新提交上；已存在的 Release 会替换附件和说明）。带 `-` 的 tag（如 `v0.2.0-beta.1`）发布为预发布版。应用只做了 ad-hoc 签名、没有公证，首次打开可能需要 `xattr -dr com.apple.quarantine /Applications/Metcatty.app`。dmg 由 `scripts/make-dmg.sh` 制作，背景图由 `scripts/dmg-background.swift` 生成。
 
 快捷键：⌘T 本地终端 · ⌘N 新主机 · ⌘K 快速连接 · ⌘D 向右分屏 · ⇧⌘D 向下分屏 · ⌘W 关闭面板 · ⇧⌘] / ⇧⌘[ 切换标签 · ⇧⌘R 重连 · ⌘F / ⌘G / ⇧⌘G 查找 · ⌘+ / ⌘- / ⌘0 字号 · ⌥⌘B 广播输入 · ⇧⌘E 输入栏 · ⇧⌘K 清屏 · ⇧⌘S 保存屏幕 · ⌥⌘L 开始 / 停止会话日志 · ⌥⌘I Catty Agent
 
@@ -77,7 +77,7 @@ Vendor/
   swift-nio-ssh/  swift-nio-ssh（Apache-2.0，Wellz26 0.3.4 分支）的修改版：keyboard-interactive、异步签名（agent）、
                   rsa-sha2 认证算法名、可发送任意全局请求（keepalive）
 Tests/CoreChecks/        `swift run core-checks`
-scripts/                 bundle.sh、gen-themes.py
+scripts/                 bundle.sh、make-dmg.sh、dmg-background.swift、gen-themes.py
 .github/workflows/       release.yml（打 tag 自动发布 Releases）
 ```
 
