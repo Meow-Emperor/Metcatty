@@ -9,6 +9,10 @@ public enum SecretKey: Hashable, Sendable {
     case keyPassphrase(keyId: String)
     case identityPassword(identityId: String)
     case aiApiKey
+    /// API key of one AI provider configuration.
+    case aiProviderKey(configId: String)
+    /// Value of a custom HTTP header of one AI provider configuration.
+    case aiProviderHeader(configId: String, name: String)
     /// otpauth://totp/... URI (holds the TOTP secret).
     case hostTotp(hostId: String)
     /// Password for the host's HTTP / SOCKS5 proxy.
@@ -23,6 +27,8 @@ public enum SecretKey: Hashable, Sendable {
         case .keyPassphrase(let id): "key.\(id).passphrase"
         case .identityPassword(let id): "identity.\(id).password"
         case .aiApiKey: "ai.apiKey"
+        case .aiProviderKey(let id): "ai.provider.\(id).apiKey"
+        case .aiProviderHeader(let id, let name): "ai.provider.\(id).header.\(name.lowercased())"
         }
     }
 }
@@ -45,9 +51,13 @@ public enum SecretStoreError: Error, LocalizedError {
 
 /// Generic-password items under one service. Values are cached in memory
 /// after first read so the Keychain is not hit repeatedly per connection.
+/// Misses ("not found", "user denied access") are cached too, so a missing or
+/// refused item never triggers repeated Keychain lookups or prompts (D-14);
+/// `set` clears the negative entry.
 public final class KeychainSecretStore: SecretStore, @unchecked Sendable {
     public let service: String
     private var cache: [String: String] = [:]
+    private var misses: Set<String> = []
     private let lock = NSLock()
 
     public init(service: String = "app.metcatty.vault") {
@@ -57,6 +67,7 @@ public final class KeychainSecretStore: SecretStore, @unchecked Sendable {
     public func get(_ key: SecretKey) -> String? {
         lock.lock(); defer { lock.unlock() }
         if let cached = cache[key.account] { return cached }
+        if misses.contains(key.account) { return nil }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -65,15 +76,26 @@ public final class KeychainSecretStore: SecretStore, @unchecked Sendable {
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
         var out: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data,
-              let str = String(data: data, encoding: .utf8) else { return nil }
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        guard status == errSecSuccess, let data = out as? Data, let str = String(data: data, encoding: .utf8) else {
+            if [errSecItemNotFound, errSecUserCanceled, errSecAuthFailed, errSecInteractionNotAllowed].contains(status) {
+                misses.insert(key.account)
+            }
+            return nil
+        }
         cache[key.account] = str
         return str
     }
 
+    /// Forgets cached misses (e.g. after the user granted Keychain access again).
+    public func clearNegativeCache() {
+        lock.lock(); defer { lock.unlock() }
+        misses.removeAll()
+    }
+
     public func set(_ value: String?, for key: SecretKey) throws {
         lock.lock(); defer { lock.unlock() }
+        misses.remove(key.account)
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

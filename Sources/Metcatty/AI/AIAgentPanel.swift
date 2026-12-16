@@ -18,11 +18,15 @@ struct AIAgentPanel: View {
             }
             .padding(10)
             Divider()
-            if !ai.isConfigured || ai.apiKey.isEmpty && app.settings.aiBaseURL.contains("openai.com") {
+            if let issue = ai.setupIssue {
                 ContentUnavailableView {
                     Label("Set up an AI provider", systemImage: "key")
                 } description: {
-                    Text("Any OpenAI-compatible endpoint works (OpenAI, DeepSeek, Ollama, LM Studio…).")
+                    switch issue {
+                    case .model: Text("Choose a provider and a model in Settings → Catty Agent.")
+                    case .baseURL: Text("Enter the Base URL of your OpenAI-compatible endpoint.")
+                    case .apiKey: Text("Save an API key for \(ai.provider.name).")
+                    }
                 } actions: {
                     Button("Open Settings") { openSettings() }
                 }
@@ -38,13 +42,29 @@ struct AIAgentPanel: View {
                                 AIItemView(item: item).id(item.id)
                             }
                             if ai.isRunning {
-                                ProgressView().controlSize(.small).id("progress")
+                                if !ai.liveReasoning.isEmpty {
+                                    Label {
+                                        Text(ai.liveReasoning.suffix(600)).font(.caption).foregroundStyle(.secondary)
+                                    } icon: {
+                                        Image(systemName: "brain").foregroundStyle(.secondary)
+                                    }
+                                }
+                                if !ai.liveText.isEmpty {
+                                    Text(ai.liveText)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
+                                }
+                                ProgressView().controlSize(.small)
                             }
+                            Color.clear.frame(height: 1).id("bottom")
                         }
                         .padding(10)
                     }
                     .onChange(of: ai.items.count) {
-                        withAnimation { proxy.scrollTo(ai.items.last?.id, anchor: .bottom) }
+                        withAnimation { proxy.scrollTo("bottom", anchor: .bottom) }
+                    }
+                    .onChange(of: ai.liveText.count / 80) {
+                        proxy.scrollTo("bottom", anchor: .bottom)
                     }
                 }
                 Divider()
@@ -101,11 +121,17 @@ private struct CommandCard: View {
     @Environment(AppModel.self) private var app
     let request: AIAgentModel.CommandRequest
     @ViewState private var expanded = false
+    @FocusState private var focused: Bool
+
+    /// Only the oldest waiting card reacts to ⌘↩; later ones are queued.
+    private var isFirstPending: Bool { app.ai.firstPendingRequestId == request.id }
+    /// High-risk (confirm-tier) commands need a mouse click; ⌘↩ does nothing.
+    private var needsClick: Bool { request.warning != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Image(systemName: "terminal").foregroundStyle(.secondary)
+                Image(systemName: isBlocked ? "hand.raised.fill" : "terminal").foregroundStyle(isBlocked ? .red : .secondary)
                 Text("Run on \(request.target)").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 stateBadge
@@ -116,15 +142,32 @@ private struct CommandCard: View {
                 .padding(6)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
-            if let reason = request.reason { Text(reason).font(.caption).foregroundStyle(.secondary) }
+            if case .blocked(let summary) = request.state {
+                Text("Blocked by the command blocklist: \(summary). It was not run.")
+                    .font(.caption).foregroundStyle(.red)
+            }
+            if let rule = request.warning, request.state == .pending {
+                Label("High-risk command: \(rule.summary). Check it carefully; ⌘↩ is disabled for this card.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.red)
+            }
+            if case .notSent(let reason) = request.state, !reason.isEmpty {
+                Text(reason).font(.caption).foregroundStyle(.orange)
+            }
+            if request.invisible {
+                Text("Ran in the background (not shown in the terminal).").font(.caption).foregroundStyle(.secondary)
+            }
             if request.state == .pending {
+                // No `.defaultAction`: Return must never approve a command (D-09).
                 HStack {
-                    Button("Run") { app.ai.decide(request, .run) }.keyboardShortcut(.defaultAction)
+                    Button("Run") { app.ai.decide(request, .run) }
                     Button("Type into Terminal") { app.ai.decide(request, .typeIntoTerminal) }
                     Spacer()
                     Button("Reject", role: .destructive) { app.ai.decide(request, .reject) }
                 }
                 .controlSize(.small)
+                Text(isFirstPending ? (needsClick ? "Click Run to approve · Esc reject" : "⌘↩ approve once · Esc reject") : "Queued")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             if !request.output.isEmpty {
                 DisclosureGroup(isExpanded: $expanded) {
@@ -140,6 +183,29 @@ private struct CommandCard: View {
         }
         .padding(8)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.accentColor, lineWidth: focused && request.state == .pending ? 2 : 0)
+        }
+        .focusable(request.state == .pending)
+        .focused($focused)
+        // Keys only act while this card has focus: ⌘↩ approves once, Esc rejects,
+        // plain Return is swallowed so it can never approve.
+        .onKeyPress(keys: [.return], phases: .down) { press in
+            guard request.state == .pending else { return .ignored }
+            if press.modifiers.contains(.command), isFirstPending, !needsClick { app.ai.decide(request, .run) }
+            return .handled
+        }
+        .onKeyPress(.escape) {
+            guard request.state == .pending else { return .ignored }
+            app.ai.decide(request, .reject)
+            return .handled
+        }
+    }
+
+    private var isBlocked: Bool {
+        if case .blocked = request.state { return true }
+        return false
     }
 
     @ViewBuilder private var stateBadge: some View {
@@ -149,7 +215,10 @@ private struct CommandCard: View {
         case .done(let code): Text("exit \(code.map(String.init) ?? "?")").font(.caption2).foregroundStyle(code == 0 ? .green : .red)
         case .sentToTerminal: Text("Typed").font(.caption2).foregroundStyle(.secondary)
         case .rejected: Text("Rejected").font(.caption2).foregroundStyle(.secondary)
-        case .failed: Text("Failed").font(.caption2).foregroundStyle(.red)
+        case .cancelled: Text("Cancelled").font(.caption2).foregroundStyle(.secondary)
+        case .failed(let message): Text("Failed").font(.caption2).foregroundStyle(.red).help(message)
+        case .blocked: Text("Blocked").font(.caption2).foregroundStyle(.red)
+        case .notSent: Text("Not sent").font(.caption2).foregroundStyle(.orange)
         }
     }
 }

@@ -20,7 +20,7 @@
 | 终端 SFTP 侧栏 | 终端标签工具栏里的「SFTP 侧栏」。它复用终端已有的 SSH 连接，可追随终端当前目录（OSC 7），可「定位路径到终端」，也可一键「启用目录追踪」 |
 | 端口转发 | 本地 (-L)、远程 (-R)、动态 SOCKS5 (-D)。可设置自动启动；断线后自动重连，每 3 秒一次，最多 5 次；提供全部启动 / 全部停止。规则会随 Netcatty 数据一起导入 |
 | 导入 Netcatty | 直接读取 `~/Library/Application Support/netcatty/vault-backups` 里的加密备份（原生解密 Electron safeStorage `v10` 格式和 `enc:v1:` 字段），也支持纯 JSON SyncPayload |
-| Catty Agent | OpenAI 兼容接口（OpenAI、DeepSeek、Ollama、LM Studio 等），可调用工具 `read_terminal`、`run_command`。**每条命令都需要用户批准**，可以选择在后台执行并捕获输出，也可以直接键入终端 |
+| Catty Agent | 支持 OpenAI / Anthropic / Gemini / Responses 等协议的多家服务商，流式输出。工具：`get_environment`、`terminal_execute`、`terminal_read_context`、`tool_output_read`。命令在你正在看的终端里执行（本地和 SSH 相同），能拿到退出码，可用 ^C 取消；**每条命令都需要用户批准**，也可以选择只键入终端、由你自己回车。危险命令（格式化磁盘、`rm -rf /` 等）直接拦截，高危命令必须鼠标点击批准；发给模型的输出会先打码（密码、令牌、私钥）并裁剪 |
 | 主题 | 由脚本从 Netcatty 生成的 87 套终端配色（`scripts/gen-themes.py`） |
 | 语言 | 简体中文 / English，默认跟随系统；可在 设置 → 通用 → 语言 中切换，大部分界面立即生效，其余文字重启后生效。译文在 `Resources/Localization/*.lproj/Localizable.strings` |
 

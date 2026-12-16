@@ -91,6 +91,13 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPrincipalClass</key><string>NSApplication</string>
   <key>NSHumanReadableCopyright</key><string>Metcatty — GPL-3.0-or-later. Derived from Netcatty.</string>
   <key>NSLocalNetworkUsageDescription</key><string>Metcatty connects to SSH servers on your local network.</string>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <!-- Catty Agent: local models (Ollama, LM Studio) and user-configured
+         http:// AI gateways must be reachable (docs/ai/netcatty-catty-spec.md §4.5, D-23). -->
+    <key>NSAllowsLocalNetworking</key><true/>
+    <key>NSAllowsArbitraryLoads</key><true/>
+  </dict>
   <key>UTExportedTypeDeclarations</key>
   <array>
     <dict>

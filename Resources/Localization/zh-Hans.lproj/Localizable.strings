@@ -247,6 +247,53 @@
 "Invalid AI base URL." = "AI 接口地址无效。";
 "AI request failed (%lld): %@" = "AI 请求失败（%1$lld）：%2$@";
 "AI returned an empty response." = "AI 返回了空响应。";
+"The AI provider returned an error: %@" = "AI 服务返回错误：%@";
+"Could not read the AI response (%@: %@). Response starts with: %@" = "无法解析 AI 响应（%1$@：%2$@）。响应开头：%3$@";
+"The model returned no content." = "模型未返回内容。";
+"The answer was cut off (length limit)." = "回答被截断（达到长度上限）。";
+"The answer was blocked by the provider's safety filter." = "回答被服务商的安全策略拦截。";
+"⌘↩ approve once · Esc reject" = "⌘↩ 批准一次 · Esc 拒绝";
+"Queued" = "排队中";
+"This model does not support tool calls; switched to plain chat." = "当前模型不支持工具调用，已切换为纯聊天。";
+"Choose a provider and a model in Settings → Catty Agent." = "请在“设置 → Catty Agent”中选择服务商和模型。";
+"Enter the Base URL of your OpenAI-compatible endpoint." = "请填写 OpenAI 兼容接口的地址。";
+"Save an API key for %@." = "请为 %@ 保存 API 密钥。";
+
+/* Catty Agent settings */
+"Provider" = "服务商";
+"OpenAI compatible" = "OpenAI 兼容";
+"OpenAI API" = "OpenAI 接口";
+"Fetch models from the provider" = "从服务商获取模型列表";
+"Requests go to %@" = "请求地址：%@";
+"Delete API Key" = "删除 API 密钥";
+"Local Ollama works without a key; Ollama Cloud needs one." = "本地 Ollama 无需密钥；Ollama Cloud 需要。";
+"Options" = "选项";
+"The model supports tool calling" = "模型支持工具调用";
+"Skip TLS certificate verification (self-signed endpoints)" = "跳过 TLS 证书校验（自签名接口）";
+"Max output tokens" = "最大输出 token 数";
+"Provider default" = "服务商默认";
+"Reasoning effort" = "思考深度";
+"Plain http:// endpoints are allowed. Outside your local network, prefer HTTPS: API keys are sent in clear text over http." = "允许使用 http:// 接口。局域网以外请优先使用 HTTPS：通过 http 发送时 API 密钥是明文。";
+"Test Connection" = "检测连接";
+"Connected (%lld ms)" = "连接正常（%lld ms）";
+"Reached endpoint, but response looks incomplete (%lld ms)" = "已连通，但响应不完整（%lld ms）";
+"Connected, but slow (%lld ms)" = "已连通，但较慢（%lld ms）";
+"Failed (%@)" = "检测失败（%@）";
+"Enter a Base URL first" = "请先填写接口地址";
+"Enter an API key first" = "请先填写 API 密钥";
+"Failed to fetch models (%@)" = "获取模型列表失败（%@）";
+"Failed to parse response" = "无法解析响应";
+"Invalid or duplicate HTTP header" = "HTTP 请求头无效或重复";
+
+/* Catty Agent errors */
+"Request too large (HTTP 413). The AI gateway rejected the payload — usually the request body exceeded a proxy's size limit (for example nginx client_max_body_size). Try a shorter message or raise the proxy limit.\n\nRaw: %@" = "请求过大（HTTP 413）。AI 网关拒绝了请求体，通常是超出了代理的大小限制（例如 nginx 的 client_max_body_size）。请缩短消息或调高代理限制。\n\n原始信息：%@";
+"AI gateway error (HTTP %lld). The proxy in front of the provider returned an error — the upstream AI service may be unreachable or timing out.\n\nRaw: %@" = "AI 网关错误（HTTP %1$lld）。服务商前面的代理返回了错误，上游 AI 服务可能无法访问或超时。\n\n原始信息：%2$@";
+"The server returned an HTML page instead of a JSON response. A proxy (nginx / CDN / gateway) between you and the AI provider probably intercepted the request — commonly a size limit, an auth failure or the upstream service being down.\n\nRaw: %@" = "服务器返回的是 HTML 页面而不是 JSON。很可能是你和 AI 服务商之间的代理（nginx / CDN / 网关）拦截了请求，常见原因是大小限制、认证失败或上游服务宕机。\n\n原始信息：%@";
+"The AI response could not be parsed. A proxy may have replaced or truncated the response body, or the provider returned a non-standard format.\n\nRaw: %@" = "无法解析 AI 响应。可能是代理替换或截断了响应体，或者服务商返回了非标准格式。\n\n原始信息：%@";
+"The provider rejected the credentials (HTTP %lld). Check the API key and the base URL in Settings → Catty Agent.\n\nRaw: %@" = "服务商拒绝了凭据（HTTP %1$lld）。请在“设置 → Catty Agent”中检查 API 密钥和接口地址。\n\n原始信息：%2$@";
+"Rate limited or out of quota (HTTP 429). Wait a moment or check your plan.\n\nRaw: %@" = "触发限流或额度不足（HTTP 429）。请稍后再试或检查你的套餐。\n\n原始信息：%@";
+"The AI provider did not respond in time.\n\nRaw: %@" = "AI 服务商响应超时。\n\n原始信息：%@";
+"Could not reach the AI provider: %@" = "无法连接到 AI 服务商：%@";
 
 /* MARK: - Settings */
 "Language" = "语言";
@@ -654,3 +701,11 @@
 "Choose Session Log Folder" = "选择会话日志目录";
 "Choose" = "选择";
 "Choose an application to open session logs with." = "选择用于打开会话日志的应用。";
+"Blocked by the command blocklist: %@. It was not run." = "已被命令黑名单拦截：%@。命令没有执行。";
+"High-risk command: %@. Check it carefully; ⌘↩ is disabled for this card." = "高危命令：%@。请仔细核对；此卡片不响应 ⌘↩。";
+"Click Run to approve · Esc reject" = "点击“运行”批准 · Esc 拒绝";
+"Ran in the background (not shown in the terminal)." = "在后台执行（未显示在终端中）。";
+"Blocked" = "已拦截";
+"Not sent" = "未发送";
+"Prompt not recognized; nothing was typed" = "无法识别提示符，没有向终端输入任何内容";
+"Session is not connected" = "会话未连接";

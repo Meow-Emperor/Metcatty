@@ -268,7 +268,8 @@ extension SSHClient {
 
     internal func _executeCommandStream(
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
-        mode: CommandMode
+        mode: CommandMode,
+        onExitStatus: (@Sendable (Int) -> Void)? = nil
     ) async throws -> (channel: Channel, output: AsyncThrowingStream<ExecCommandOutput, Error>) {
         let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
 
@@ -302,6 +303,7 @@ extension SSHClient {
             case .exit(let status):
                 self.logger.debug("Process exited with status code \(status). Will await on EOF for correct exit")
                 exitCode.withLockedValue({ $0 = status })
+                onExitStatus?(status)
             }
         }
 
@@ -416,6 +418,35 @@ extension SSHClient {
             try await close()
         } catch {
             try await close()
+            throw error
+        }
+    }
+
+    /// Executes a command via SSH exec channel with bidirectional I/O
+    ///
+    /// Metcatty addition: `onExitStatus` receives the remote `exit-status`
+    /// (absent when the command ended by a signal or the channel was closed),
+    /// and the channel is closed when `perform` returns or throws — including
+    /// on task cancellation — so callers own the channel's lifetime.
+    @available(macOS 15.0, *)
+    public func withExec(
+        _ command: String,
+        environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
+        onExitStatus: @escaping @Sendable (Int) -> Void,
+        perform: (_ inbound: TTYOutput, _ outbound: TTYStdinWriter) async throws -> Void
+    ) async throws {
+        let (channel, output) = try await _executeCommandStream(
+            environment: environment,
+            mode: .command(command),
+            onExitStatus: onExitStatus
+        )
+
+        do {
+            let inbound = TTYOutput(sequence: output)
+            try await perform(inbound, TTYStdinWriter(channel: channel))
+            try? await channel.close()
+        } catch {
+            try? await channel.close()
             throw error
         }
     }

@@ -891,7 +891,7 @@ func run(_ name: String, _ body: () throws -> Void) {
     print(failures == before ? "✔ \(name)" : "✘ \(name)")
 }
 
-MainActor.assumeIsolated {
+await MainActor.run {
     run("hostDecodesNetcattyShapeLeniently", hostDecodesNetcattyShapeLeniently)
     run("groupTree", groupTree)
     run("safeStorageRoundTrip", safeStorageRoundTrip)
@@ -918,6 +918,34 @@ MainActor.assumeIsolated {
     run("sessionLogTextChunking", sessionLogTextChunking)
     run("sessionLogWriterLargeOutput", sessionLogWriterLargeOutput)
     run("sessionLogWriterExplicitFlush", sessionLogWriterExplicitFlush)
+    // AI (Catty Agent)
+    run("aiDecodeStandardToolCall", aiDecodeStandardToolCall)
+    run("aiDecodeToolCallMissingType", aiDecodeToolCallMissingType)
+    run("aiDecodeToolCallMissingId", aiDecodeToolCallMissingId)
+    run("aiDecodeToolCallObjectArguments", aiDecodeToolCallObjectArguments)
+    run("aiDecodeToolCallMissingArguments", aiDecodeToolCallMissingArguments)
+    run("aiDecodeContentArray", aiDecodeContentArray)
+    run("aiDecodeContentMissingOrNull", aiDecodeContentMissingOrNull)
+    run("aiDecodeRoleMissing", aiDecodeRoleMissing)
+    run("aiReasoningContentRoundTrip", aiReasoningContentRoundTrip)
+    run("aiAssistantWithoutToolCallsNeverEncodesNull", aiAssistantWithoutToolCallsNeverEncodesNull)
+    run("aiResponseStandardAndFinishReason", aiResponseStandardAndFinishReason)
+    run("aiResponseErrorBody", aiResponseErrorBody)
+    run("aiResponseUndecodable", aiResponseUndecodable)
+    run("aiCancellationIsNotAnError", aiCancellationIsNotAnError)
+    run("aiReasoningReplayRule", aiReasoningReplayRule)
+    run("aiHistoryRepair", aiHistoryRepair)
+    runAIWireChecks()
+    runAIExecChecks()
+}
+await runAIAsyncChecks()
+// Interactive zsh / bash on a pseudo-terminal (stage 3 execution protocol).
+if CommandLine.arguments.contains("--pty") {
+    runAIPTYChecks()
+}
+// End-to-end run against scripts/ai-fake-endpoint.py (scripts/ai-e2e.sh).
+if let flag = CommandLine.arguments.firstIndex(of: "--e2e"), flag + 1 < CommandLine.arguments.count {
+    await runAIEndToEnd(base: CommandLine.arguments[flag + 1])
 }
 print(failures == 0 ? "All checks passed." : "\(failures) check(s) failed.")
 exit(failures == 0 ? 0 : 1)

@@ -22,7 +22,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Entry point. Debug builds can run the AI execution self test instead of
+/// the UI (`METCATTY_AI_SELFTEST=<dir>`, see AIExecSelfTest.swift).
 @main
+enum MetcattyMain {
+    static func main() {
+        #if DEBUG
+        if MainActor.assumeIsolated({ AIExecSelfTestLauncher.runIfRequested() }) { return }
+        #endif
+        MetcattyApp.main()
+    }
+}
+
 struct MetcattyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     /// Single app-wide model. (`@State` with an @Observable class needs the

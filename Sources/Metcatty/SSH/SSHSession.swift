@@ -167,24 +167,51 @@ final class SSHSession: TerminalSession {
         return text
     }
 
-    override func execute(_ command: String) async throws -> CommandResult {
-        guard let client = connection?.client else {
-            throw NSError(domain: "Metcatty", code: 2, userInfo: [NSLocalizedDescriptionKey: "Session is not connected"])
-        }
-        var output = ""
-        var exitCode: Int? = 0
-        do {
-            let stream = try await client.executeCommandStream(command)
-            for try await chunk in stream {
-                switch chunk {
-                case .stdout(let b), .stderr(let b): output += String(buffer: b)
+    // MARK: AI execution
+
+    /// Remote login shell flavour, probed once per session (3 s, exec channel).
+    private(set) var remoteShellKind: ShellKind?
+    private var shellProbe: Task<ShellKind, Never>?
+
+    override var aiShellKind: ShellKind { remoteShellKind ?? .posix }
+
+    /// The interactive channel is open; otherwise only the invisible fallback works.
+    override var canExecuteInPTY: Bool { status == .connected && writer != nil }
+
+    /// Reads the login shell (`$SHELL`) so fish gets the fish wrapper. Falls
+    /// back to POSIX when the probe fails or takes longer than 3 s.
+    func ensureShellKind() async {
+        guard remoteShellKind == nil, let raw = connection?.client else { return }
+        let client = UncheckedSendable(value: raw)
+        if shellProbe == nil {
+            shellProbe = Task {
+                await withTaskGroup(of: ShellKind?.self) { group in
+                    group.addTask {
+                        guard let out = try? await client.value.executeCommand("printf %s \"$SHELL\"", maxResponseSize: 4096) else { return nil }
+                        let path = String(buffer: out).trimmingCharacters(in: .whitespacesAndNewlines)
+                        return path.isEmpty ? nil : ShellKind(shellPath: path)
+                    }
+                    group.addTask {
+                        try? await Task.sleep(for: .seconds(3))
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first ?? .posix
                 }
-                if output.utf8.count > 256_000 { output += "\n…(truncated)"; break }
             }
-        } catch let failed as SSHClient.CommandFailed {
-            exitCode = failed.exitCode
         }
-        return CommandResult(output: output, exitCode: exitCode)
+        remoteShellKind = await shellProbe?.value ?? .posix
+    }
+
+    /// Invisible fallback through an exec channel (fixes D-07).
+    override func executeFallback(_ command: String, timeout: TimeInterval) async -> TerminalExecResult {
+        guard let client = connection?.client else {
+            return .failure("No terminal stream or SSH client available for this session")
+        }
+        let outcome = await SSHFallbackExec.run(client: client, command: command, timeout: timeout,
+                                                limit: LocalFallbackExec.outputLimit)
+        return outcome.result(charset: charset)
     }
 
     // MARK: Transport

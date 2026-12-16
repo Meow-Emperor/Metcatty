@@ -5,11 +5,6 @@ import MetcattyCore
 import Observation
 import SwiftTerm
 
-struct CommandResult: Sendable {
-    var output: String
-    var exitCode: Int?
-}
-
 enum SessionStatus: Equatable {
     case connecting(String)
     case connected
@@ -84,10 +79,10 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
     /// Ends the session; the log is flushed synchronously so nothing is lost.
     func close() { stopSessionLogSynchronously() }
 
-    /// Executes a non-interactive command on the session's machine (used by
-    /// the AI agent); output is captured instead of shown in the terminal.
-    func execute(_ command: String) async throws -> CommandResult {
-        throw NSError(domain: "Metcatty", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not supported"])
+    /// Invisible fallback execution, used only when the PTY cannot take the
+    /// command (docs/ai/netcatty-catty-spec.md §7.3). Subclasses override.
+    func executeFallback(_ command: String, timeout: TimeInterval) async -> TerminalExecResult {
+        .failure("No terminal stream or SSH client available for this session")
     }
 
     // MARK: Data path
@@ -96,16 +91,203 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
     func transmit(_ bytes: ArraySlice<UInt8>) {}
 
     /// Called by subclasses with bytes from the transport.
+    ///
+    /// Order: charset → UTF-8, AI display filter (hides the wrapper echo and
+    /// marker lines, docs/ai/netcatty-catty-spec.md §7.3), output taps (the AI
+    /// command runner reads the unfiltered text), session log, keyword
+    /// highlighter, emulator.
     func receive(_ bytes: ArraySlice<UInt8>) {
         guard let view = terminalView else { return }
         var data: [UInt8]
         if let decoder { data = decoder.convert(bytes) } else { data = Array(bytes) }
+        let osc133 = Osc133Scanner.markers(in: data)
+        if !outputTaps.isEmpty || displayFilter != nil {
+            inReceive = true
+            defer { inReceive = false }
+            let text = interceptChunker.consume(data)
+            if var filter = displayFilter {
+                let shown = filter.process(text)
+                displayFilter = filter
+                data = Array(shown.utf8)
+            } else {
+                data = Array(text.utf8)
+            }
+            for tap in outputTaps.values { tap(text) }
+            // A tap that finished may have removed the last intercept: release
+            // the incomplete trailing character after this chunk, in order.
+            if outputTaps.isEmpty && displayFilter == nil { data += interceptChunker.flushBytes() }
+        }
         // Session log: UTF-8 decoded text, before the keyword highlighter adds
         // its own escape sequences.
         appendToSessionLog(data)
         if let highlighter { data = highlighter.process(data[...]) }
         view.feed(byteArray: data[...])
+        if !osc133.isEmpty { trackOsc133(osc133) }
     }
+
+    // MARK: AI command execution support
+
+    /// Observers of decoded output text (before the display filter).
+    @ObservationIgnored private var outputTaps: [UUID: (String) -> Void] = [:]
+    /// Hides the AI wrapper echo and marker lines from the screen and the log.
+    @ObservationIgnored private(set) var displayFilter: MarkerDisplayFilter?
+    @ObservationIgnored private var interceptChunker = InterceptChunker()
+    @ObservationIgnored private var filterRemoval: Task<Void, Never>?
+    @ObservationIgnored private var inReceive = false
+    /// True while the AI runs a command here (one at a time per terminal).
+    @ObservationIgnored var aiExecActive = false
+    /// OSC 133 state: a command is running (C after the last A/B).
+    @ObservationIgnored private(set) var osc133Running = false
+    /// Cursor position recorded at OSC 133;B (end of prompt), if any.
+    @ObservationIgnored private(set) var osc133PromptCursor: (row: Int, column: Int)?
+
+    func addOutputTap(_ tap: @escaping (String) -> Void) -> UUID {
+        let id = UUID()
+        outputTaps[id] = tap
+        return id
+    }
+
+    func removeOutputTap(_ id: UUID) {
+        outputTaps[id] = nil
+        releaseInterceptIfIdle()
+    }
+
+    func installDisplayFilter(_ filter: MarkerDisplayFilter) {
+        filterRemoval?.cancel()
+        if let old = displayFilter {
+            var o = old
+            let held = o.flush()
+            if !held.isEmpty { terminalView?.feed(text: held) }
+        }
+        displayFilter = filter
+    }
+
+    /// Ends hiding; keeps dropping this run's marker lines for `linger`
+    /// (late echo after a cancelled start), then removes the filter.
+    func retireDisplayFilter(marker: String, linger: Duration) {
+        guard var filter = displayFilter, filter.marker == marker else { return }
+        filter.reveal()
+        displayFilter = filter
+        filterRemoval?.cancel()
+        filterRemoval = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: linger)
+            guard !Task.isCancelled, let self, var f = self.displayFilter, f.marker == marker else { return }
+            let held = f.flush()
+            self.displayFilter = nil
+            if !held.isEmpty { self.terminalView?.feed(text: held) }
+            self.releaseInterceptIfIdle()
+        }
+    }
+
+    private func releaseInterceptIfIdle() {
+        guard !inReceive, outputTaps.isEmpty, displayFilter == nil else { return }
+        let tail = interceptChunker.flushBytes()
+        if !tail.isEmpty { terminalView?.feed(byteArray: tail[...]) }
+    }
+
+    private func trackOsc133(_ markers: [UInt8]) {
+        for m in markers {
+            switch m {
+            case UInt8(ascii: "A"): osc133Running = false; osc133PromptCursor = nil
+            case UInt8(ascii: "B"):
+                osc133Running = false
+                if let snap = terminalView?.terminalContentSnapshot(region: .history(maximumScrollbackRows: -1)) {
+                    osc133PromptCursor = (snap.cursorRow, snap.cursorColumn)
+                }
+            case UInt8(ascii: "C"): osc133Running = true; osc133PromptCursor = nil
+            case UInt8(ascii: "D"): osc133Running = false; osc133PromptCursor = nil
+            default: break
+            }
+        }
+    }
+
+    /// What the readiness check needs, read from the buffer without touching
+    /// the selection (docs/ai/spec-appendix-tools.md §5.4 step 3).
+    func readinessInput() -> ShellReadinessInput {
+        let connected = status == .connected
+        guard let snap = terminalView?.terminalContentSnapshot(region: .history(maximumScrollbackRows: 4)) else {
+            return ShellReadinessInput(connected: connected, alternateScreen: false, lines: [], textAfterCursor: false)
+        }
+        let upToCursor = snap.rows.filter { $0.absoluteRow <= snap.cursorRow }.suffix(6)
+        var lines: [String] = []
+        var after = false
+        for row in upToCursor {
+            if row.absoluteRow == snap.cursorRow {
+                let column = min(max(0, snap.cursorColumn), row.cells.count)
+                lines.append(TerminalContentRowSnapshot(absoluteRow: row.absoluteRow, cells: Array(row.cells.prefix(column))).text)
+                after = row.cells.dropFirst(column).contains { !$0.isBlank && $0.text != " " }
+            } else {
+                lines.append(row.text)
+            }
+        }
+        let emptyPrompt = osc133PromptCursor.map { $0.row == snap.cursorRow && $0.column == snap.cursorColumn } ?? false
+        return ShellReadinessInput(connected: connected, alternateScreen: snap.bufferKind == .alt,
+                                   osc133Running: osc133Running, osc133EmptyPrompt: emptyPrompt && !after,
+                                   lines: lines, textAfterCursor: after)
+    }
+
+    struct ContextRead {
+        var content: String
+        var startLine: Int
+        var endLine: Int
+        var returnedLines: Int
+        var hasMoreBefore: Bool
+        var hasMoreAfter: Bool
+        var alternateScreen: Bool
+        var cursorLine: Int
+        var cursorAtLineEnd: Bool
+    }
+
+    /// `terminal_read_context` (docs/ai/spec-appendix-tools.md §2.7): reads the
+    /// buffer through a snapshot, so the user's selection is untouched (D-17).
+    /// Line numbers are SwiftTerm's scroll-invariant row numbers.
+    func readContext(range: String, startLine: Int?, maxLines: Int) -> ContextRead? {
+        guard let view = terminalView else { return nil }
+        let region: TerminalContentRegion
+        switch range {
+        case "viewport": region = .viewport
+        case "lines": region = .rows(max(0, startLine ?? 0)..<(max(0, startLine ?? 0) + maxLines + 1))
+        case "head": region = .all
+        default: region = .history(maximumScrollbackRows: maxLines + 1)
+        }
+        guard let snap = view.terminalContentSnapshot(region: region) else { return nil }
+        var rows = snap.rows
+        // Drop blank rows below the cursor (unused screen area).
+        while let last = rows.last, last.absoluteRow > snap.cursorRow, last.text.trimmingCharacters(in: .whitespaces).isEmpty {
+            rows.removeLast()
+        }
+        var hasBefore = false, hasAfter = false
+        switch range {
+        case "head", "lines":
+            hasAfter = rows.count > maxLines
+            rows = Array(rows.prefix(maxLines))
+            hasBefore = range == "lines" && (startLine ?? 0) > 0
+        case "viewport":
+            hasBefore = (rows.first?.absoluteRow ?? 0) > 0
+            if rows.count > maxLines { rows = Array(rows.suffix(maxLines)) }
+        default:
+            hasBefore = rows.count > maxLines
+            rows = Array(rows.suffix(maxLines))
+        }
+        let cursorRow = rows.first { $0.absoluteRow == snap.cursorRow }
+        return ContextRead(
+            content: rows.map(\.text).joined(separator: "\n"),
+            startLine: rows.first?.absoluteRow ?? 0,
+            endLine: rows.last?.absoluteRow ?? 0,
+            returnedLines: rows.count,
+            hasMoreBefore: hasBefore,
+            hasMoreAfter: hasAfter,
+            alternateScreen: snap.bufferKind == .alt,
+            cursorLine: snap.cursorRow,
+            cursorAtLineEnd: cursorRow.map { snap.cursorColumn >= $0.text.count } ?? false
+        )
+    }
+
+    /// The shell flavour used to wrap AI commands.
+    var aiShellKind: ShellKind { .posix }
+
+    /// The PTY can take AI commands (false: only the invisible fallback works).
+    var canExecuteInPTY: Bool { status == .connected }
 
     /// Input for this session's transport only (no broadcast).
     func deliverInput(_ bytes: ArraySlice<UInt8>) {
@@ -472,25 +654,31 @@ final class LocalSession: TerminalSession {
         onShellExit?(self)
     }
 
-    override func execute(_ command: String) async throws -> CommandResult {
+    override var aiShellKind: ShellKind { ShellKind(shellPath: shell) }
+
+    override var canExecuteInPTY: Bool { status == .connected && process.running }
+
+    /// Invisible fallback (fixes D-06): own process group, `-c` not `-lc`,
+    /// bounded asynchronous reads, kill the whole group on timeout / cancel,
+    /// a background child (`sleep 60 &`) cannot keep the call waiting.
+    override func executeFallback(_ command: String, timeout: TimeInterval) async -> TerminalExecResult {
         let shell = self.shell
-        let cwd = currentDirectory.flatMap { URL(string: $0)?.path } ?? NSHomeDirectory()
-        return try await Task.detached {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: shell)
-            p.arguments = ["-lc", command]
-            p.currentDirectoryURL = URL(fileURLWithPath: cwd)
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            p.standardInput = FileHandle.nullDevice
-            try p.run()
-            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 120, execute: killer)
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            killer.cancel()
-            return CommandResult(output: String(decoding: data, as: UTF8.self), exitCode: Int(p.terminationStatus))
-        }.value
+        var cwd = currentDirectory.flatMap { raw -> String? in
+            guard raw.hasPrefix("file://"), let url = URL(string: raw), !url.path.isEmpty else { return raw }
+            return url.path
+        } ?? NSHomeDirectory()
+        var isDir: ObjCBool = false
+        if !FileManager.default.fileExists(atPath: cwd, isDirectory: &isDir) || !isDir.boolValue { cwd = NSHomeDirectory() }
+        let directory = cwd
+        let flag = CancelFlag()
+        let outcome = await withTaskCancellationHandler {
+            await Task.detached {
+                LocalFallbackExec.run(shell: shell, command: command, cwd: directory, timeout: timeout,
+                                      limit: LocalFallbackExec.outputLimit, cancel: flag)
+            }.value
+        } onCancel: {
+            flag.set()
+        }
+        return outcome.result(charset: charset)
     }
 }

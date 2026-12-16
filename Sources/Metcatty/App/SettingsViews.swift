@@ -446,27 +446,200 @@ private struct ConnectionSettingsTab: View {
 private struct AISettingsTab: View {
     @Environment(AppModel.self) private var model
     @ViewState private var apiKey = ""
+    @ViewState private var keyError: String?
+    @ViewState private var models: [DiscoveredModel] = []
+    @ViewState private var modelsError: String?
+    @ViewState private var loadingModels = false
+    @ViewState private var probeText: String?
+    @ViewState private var probeHealth: AIConnectionProbe.Health?
+    @ViewState private var probing = false
 
     var body: some View {
-        @Bindable var s = model.settings
+        let ai = model.ai
+        let config = model.settings.aiProvider
+        let preset = config.providerId.preset
         Form {
-            TextField("Base URL", text: $s.aiBaseURL, prompt: Text("https://api.openai.com/v1"))
-            TextField("Model", text: $s.aiModel, prompt: Text("gpt-4o-mini"))
-            SecureField("API Key", text: $apiKey, prompt: model.ai.apiKey.isEmpty ? Text(verbatim: "sk-…") : Text("•••••• (saved in Keychain)"))
-                .onSubmit { saveKey() }
-            HStack {
-                Spacer()
-                Button("Save API Key") { saveKey() }.disabled(apiKey.isEmpty)
+            Section("Provider") {
+                Picker("Provider", selection: Binding(
+                    get: { model.settings.aiActiveProvider },
+                    set: { model.settings.aiActiveProvider = $0; ai.refreshKeyState(); resetTransient() }
+                )) {
+                    ForEach(AIProviderId.allCases) { Text(verbatim: $0.preset.name).tag($0) }
+                }
+                if !preset.fixedProtocol {
+                    Picker("Protocol", selection: Binding(
+                        get: { config.resolvedStyle() },
+                        set: { style in update { $0.style = style } }
+                    )) {
+                        Text("OpenAI compatible").tag(ProviderStyle.openai)
+                        Text("Anthropic Messages").tag(ProviderStyle.anthropic)
+                        Text("Google Gemini").tag(ProviderStyle.google)
+                    }
+                    if config.resolvedStyle() == .openai {
+                        Picker("OpenAI API", selection: Binding(
+                            get: { config.resolvedOpenAIApi() },
+                            set: { api in update { $0.openaiApi = api == .responses ? .responses : nil } }
+                        )) {
+                            Text(verbatim: "Chat Completions").tag(OpenAIApiFormat.chat)
+                            Text(verbatim: "Responses").tag(OpenAIApiFormat.responses)
+                        }
+                    }
+                }
+                TextField("Base URL", text: Binding(
+                    get: { config.baseURL ?? preset.defaultBaseURL },
+                    set: { url in update { $0.baseURL = url } }
+                ), prompt: Text(verbatim: preset.defaultBaseURL.isEmpty ? "https://example.com/v1" : preset.defaultBaseURL))
+                HStack {
+                    TextField("Model", text: Binding(
+                        get: { config.defaultModel ?? "" },
+                        set: { m in update { $0.defaultModel = m } }
+                    ))
+                    Menu {
+                        ForEach(modelChoices(config)) { m in
+                            Button(m.name == m.id ? m.id : "\(m.name) (\(m.id))") { selectModel(m) }
+                        }
+                    } label: { Image(systemName: "list.bullet") }
+                        .menuStyle(.borderlessButton).fixedSize()
+                        .disabled(modelChoices(config).isEmpty)
+                    Button { fetchModels() } label: {
+                        if loadingModels { ProgressView().controlSize(.small) } else { Image(systemName: "arrow.clockwise") }
+                    }
+                    .buttonStyle(.borderless).help("Fetch models from the provider")
+                }
+                if let modelsError { Text(modelsError).font(.caption).foregroundStyle(.orange) }
+                Text("Requests go to \(AIProviderResolver.previewURL(config, model: config.defaultModel ?? ""))")
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }
-            Text("The model must support tool/function calling. Local endpoints such as Ollama (http://localhost:11434/v1) work without a key.")
-                .font(.caption).foregroundStyle(.secondary)
+            Section("API Key") {
+                SecureField("API Key", text: $apiKey,
+                            prompt: ai.hasAPIKey ? Text("•••••• (saved in Keychain)") : Text(verbatim: "sk-…"))
+                    .onSubmit { saveKey() }
+                HStack {
+                    if ai.hasAPIKey {
+                        Button("Delete API Key", role: .destructive) { deleteKey() }
+                    }
+                    Spacer()
+                    Button("Save API Key") { saveKey() }.disabled(apiKey.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+                if let keyError { Text(keyError).font(.caption).foregroundStyle(.red) }
+                if !config.providerId.requiresAPIKey {
+                    Text("Local Ollama works without a key; Ollama Cloud needs one.").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Section("Options") {
+                Toggle("The model supports tool calling", isOn: Binding(
+                    get: { config.toolsEnabled != false },
+                    set: { on in update { $0.toolsEnabled = on ? nil : false } }
+                ))
+                Toggle("Skip TLS certificate verification (self-signed endpoints)", isOn: Binding(
+                    get: { config.skipTLSVerify ?? false },
+                    set: { on in update { $0.skipTLSVerify = on ? true : nil } }
+                ))
+                TextField("Max output tokens", text: Binding(
+                    get: { config.advancedParams?.maxTokens.map(String.init) ?? "" },
+                    set: { text in updateParams { $0.maxTokens = Int(text.trimmingCharacters(in: .whitespaces)) } }
+                ), prompt: Text("Provider default"))
+                Picker("Reasoning effort", selection: Binding(
+                    get: { config.advancedParams?.reasoningEffort ?? "" },
+                    set: { effort in updateParams { $0.reasoningEffort = effort.isEmpty ? nil : effort } }
+                )) {
+                    Text("Provider default").tag("")
+                    ForEach(ProviderAdvancedParams.reasoningEffortOptions, id: \.self) { Text(verbatim: $0).tag($0) }
+                }
+                Text("Plain http:// endpoints are allowed. Outside your local network, prefer HTTPS: API keys are sent in clear text over http.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                HStack {
+                    Button("Test Connection") { testConnection() }.disabled(probing)
+                    if probing { ProgressView().controlSize(.small) }
+                    if let probeText {
+                        Text(probeText).font(.caption)
+                            .foregroundStyle(probeHealth == .ok ? .green : probeHealth == .warn ? .orange : .red)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
         }
         .formStyle(.grouped)
     }
 
+    private func update(_ change: (inout ProviderConfig) -> Void) {
+        var c = model.settings.aiProvider
+        change(&c)
+        model.settings.aiProvider = c
+        probeText = nil; probeHealth = nil
+    }
+
+    private func updateParams(_ change: (inout ProviderAdvancedParams) -> Void) {
+        update { c in
+            var p = c.advancedParams ?? ProviderAdvancedParams()
+            change(&p)
+            p = p.clamped()
+            c.advancedParams = p.isEmpty ? nil : p
+        }
+    }
+
+    private func resetTransient() {
+        apiKey = ""; keyError = nil; models = []; modelsError = nil; probeText = nil; probeHealth = nil
+    }
+
+    private func modelChoices(_ config: ProviderConfig) -> [DiscoveredModel] {
+        if !models.isEmpty { return models }
+        return config.providerId.preset.defaultModels.map { DiscoveredModel(id: $0) }
+    }
+
+    private func selectModel(_ m: DiscoveredModel) {
+        update { c in
+            c.defaultModel = m.id
+            if let w = m.contextWindow { c.modelContextWindows = (c.modelContextWindows ?? [:]).merging([m.id: w]) { $1 } }
+        }
+    }
+
     private func saveKey() {
-        model.ai.apiKey = apiKey
-        apiKey = ""
+        do {
+            try model.ai.saveAPIKey(apiKey)
+            apiKey = ""; keyError = nil
+        } catch {
+            keyError = error.localizedDescription
+        }
+    }
+
+    private func deleteKey() {
+        do { try model.ai.deleteAPIKey(); keyError = nil } catch { keyError = error.localizedDescription }
+    }
+
+    private func fetchModels() {
+        let ai = model.ai
+        let config = model.settings.aiProvider
+        let key = apiKey.trimmingCharacters(in: .whitespaces).isEmpty ? ai.apiKey : apiKey
+        let headers = ai.customHeaders(for: config)
+        loadingModels = true
+        Task {
+            let result = await AIModelDiscovery.fetch(config, apiKey: key, customHeaders: headers)
+            loadingModels = false
+            models = result.models
+            modelsError = result.error
+        }
+    }
+
+    private func testConnection() {
+        let ai = model.ai
+        let config = model.settings.aiProvider
+        let key = apiKey.trimmingCharacters(in: .whitespaces).isEmpty ? ai.apiKey : apiKey
+        let headers = ai.customHeaders(for: config)
+        probing = true; probeText = nil
+        Task {
+            do {
+                let result = try await AIConnectionProbe.run(config, apiKey: key, customHeaders: headers)
+                probeHealth = result.health
+                probeText = result.message
+            } catch {
+                probeHealth = .error
+                probeText = error.localizedDescription
+            }
+            probing = false
+        }
     }
 }
 
