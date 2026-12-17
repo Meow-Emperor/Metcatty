@@ -77,11 +77,27 @@ final class AppModel: SSHInteraction {
     let connectionLogs = ConnectionLogStore.live()
 
     @ObservationIgnored private(set) lazy var connector = SSHConnector(vault: vault, interaction: self)
-    @ObservationIgnored private(set) lazy var ai = AIAgentModel(app: self)
+    /// Catty Agent provider list, active model and key state (shared by panel and settings).
+    @ObservationIgnored private(set) lazy var aiSettings = AISettingsStore(
+        secrets: vault.secrets, defaults: aiStorage.defaults, persist: aiStorage.persistSettings)
+    /// Catty Agent chats: sessions, drafts, persistence.
+    @ObservationIgnored private(set) lazy var aiChats = AIChatStore(
+        persistence: aiStorage.chatDirectory.map { AIChatPersistence(directory: $0) } ?? AIChatPersistence())
+    /// Catty Agent turn runtime (one engine per chat session).
+    @ObservationIgnored private(set) lazy var ai = AIAgentRuntime(app: self)
     @ObservationIgnored private(set) lazy var portForwards = PortForwardManager(vault: vault, connector: connector)
     @ObservationIgnored var didRestoreSessions = false
 
-    init(vault: VaultStore? = nil) {
+    /// Where Catty Agent settings and chats are stored (self tests use their own).
+    struct AIStorage {
+        var defaults: UserDefaults = .standard
+        var persistSettings = true
+        var chatDirectory: URL?
+    }
+    @ObservationIgnored private let aiStorage: AIStorage
+
+    init(vault: VaultStore? = nil, aiStorage: AIStorage = AIStorage()) {
+        self.aiStorage = aiStorage
         self.vault = vault ?? VaultStore.live()
         isLocked = settings.appLockEnabled
         if let err = self.vault.lastError { errorMessage = err }

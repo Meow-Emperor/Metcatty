@@ -1,13 +1,45 @@
 # Catty Agent 移植：进度记录
 
-更新时间：2026-12-16 16:40
+更新时间：2026-12-17 12:40
 
 ## 目标
 
 Metcatty 现有 AI 功能（Catty Agent）存在异常，要按 Netcatty（`/Users/zzz/Desktop/mycode/Netcatty/Netcatty`）的内置 Catty Agent 重新实现。
 范围只包括内置 Catty Agent，以及它依赖的提供商配置、设置页和聊天面板。外部 Agent（Claude Code / Codex / Copilot CLI / Cursor / Codebuddy / Grok）、插件 AI 和外部 MCP 不在范围内。
 
-当前阶段：**阶段 0–3 已完成（12-16）**，下一步阶段 4（新聊天面板）。
+当前阶段：**阶段 0–4 已完成（12-17）**，下一步阶段 5（P1 能力）。
+
+## 阶段 4 完成情况（2026-12-17）
+
+| 项 | 做法 | 位置 |
+| --- | --- | --- |
+| 持久化模型 | `AIChatSession` / `AIChatMessage` / `AIChatToolCall`（带 replay）/ `AIToolRunInfo`（卡片状态）/ `AIToolResult` / `AIProviderContinuation` / `AIChatNotice`；`AIErrorInfo` 改为 Codable。持久化消息是唯一事实来源：每轮发送前用 `AIChatReplay.wireHistory` 重建线上历史（只回放有结果的工具调用，错误/提示行跳过，再过一遍 `AIToolHistory.repair`） | Core `AI/AIChatModels.swift` |
+| 存储 | `~/Library/Application Support/Metcatty/AIChats/<id>.json` + `index.json`，原子写，actor 串行，0.7 s 防抖；上限 1000 会话，按 `updatedAt` 淘汰；保存时按安全切点裁到每会话上限（默认 200，50–2000）；id 只允许 `[A-Za-z0-9_-]`；退出前 `applicationShouldTerminate` 先 flush | Core `AI/AIChatPersistence.swift`；`AIChatStore`；`MetcattyApp.swift` |
+| 引擎钩子 | `AIAgentEngine` 加 `onAppend`（每次写历史都回调，含停止时补的取消结果）、`replaceHistory`、`lastFailure`（分类后的错误） | Core `AI/AIAgentEngine.swift` |
+| 状态层 | `AIChatStore`（会话索引、已加载会话、每作用域 `panelView` 与草稿、历史抽屉开关、防抖保存）；`AIChatSessionState` / `AIChatMessageState` / `AIToolCallState`（@Observable，按“谁会变”拆分）；`AIComposerDraft` 单独对象；`AIStreamThrottle`（首字立即、之后 60 ms、状态切换时 flush） | `AI/Model/` |
+| 运行层 | `AIAgentRuntime`：每个聊天一个 `Run`（引擎 + ApprovalBroker + PTYCommandRunner + 去重），停止/删除一个聊天不影响其他聊天；`stop` 顺序：卡片改已取消 → 审批全部以 cancelled 恢复 → ^C → 取消轮次并 await；删除先 stop；切走不影响后台轮次；无提供商/无模型时写用户消息 + 本地提示、不发请求；标题两阶段（首条消息兜底标题 → 回合结束后用当前模型生成，用户改名优先）；作用域 = 终端标签页，打开时只自动续接同一标签页的会话（rank 3），目标标签页已不存在的历史会话选中时重绑到当前标签页 | `AI/Runtime/AIAgentRuntime.swift` |
+| 工具 | 改为按聊天的上下文（`AIToolContext`），工具固定作用于该聊天绑定的标签页，不再跟随当前活动标签页；卡片状态写到 `AIToolCallState`（命令在待审批时冻结） | `AI/AIAgentTools.swift` |
+| 面板 | 顶栏（历史、新对话、设置、关闭）→ 历史抽屉（替换消息区；重命名、删除确认、每批 80）或消息列表/空状态（最近 3 条）→ 配置提示条 → 输入框 | `AI/AIAgentPanel.swift`、`AI/Panel/AIPanelViews.swift` |
+| 消息列表 | 尾部窗口 50 条 +“加载更早”；跟随内容高度（最后一条的 revision、条数、运行状态、待审批数），距底 ≤ 24 pt 视为在底部，上滚脱离并出现 ↓；新审批卡片总是滚入视图；用户气泡纯文本；助手消息：思考块 → 块级 Markdown → 工具组 → 提示 → 迭代上限“继续” → 错误框（摘要 + 可展开“详情” + 可重试提示）→ 用量行 | `AI/Messages/AIMessageViews.swift` |
+| 工具卡片 / 审批卡片 | 单个调用直接显示卡片，多个时“已使用 n 个工具”组（未完成时展开）；状态有图标和文字徽标；审批卡片：目标醒目（与当前终端不同时橙色）、原始命令展开/复制、⌘↩ 批准一次、Esc 拒绝、单独回车被吞、不自动抢焦点、高危命令红框且批准（含 ⌘↩）走二次确认、读屏播报与无障碍操作 | `AI/Messages/AIToolCallViews.swift` |
+| 块级 Markdown（子代理） | Foundation `.full` 按 `presentationIntent` 切块：标题、段落、列表（嵌套深度、序号）、引用、代码块（语言、复制）、GFM 表格（原生支持）、分隔线；任务列表 Foundation 不支持，改写为 ☐/☑；流式解析只重解析尾部，“安全空行”处冻结前缀；链接只放行 http/https | Core `AI/MarkdownBlocks.swift`；`AI/Markdown/MarkdownView.swift` |
+| 输入框 | `NSTextView` 包装：⏎ 发送，⇧⏎/⌥⏎ 换行，组字中回车不发送，Esc 停止；关智能引号/破折号/替换/拼写更正；1 行起自动增高到 200 pt；流式时发送键变停止键；模型芯片弹层（切提供商、搜索、自定义模型 ID、刷新模型列表） | `AI/Composer/` |
+| 设置（子代理） | `AISettingsStore`：提供商列表（`ai.providerList`，从阶段 2 的按预设字典和阶段 0 单端点迁移，保留 id 以沿用钥匙串 Key）、当前提供商、composer 选的模型（`ai.activeModel`，空 = 提供商默认模型）、`hasKey` 可观察、自动标题开关、消息上限；设置页分“提供商 / 聊天”两页：列表、设为当前、添加（预设菜单）、编辑 sheet（草稿语义、检测、刷新模型、删除 Key、上下文窗口校验、高级参数）、删除确认 | `AI/Model/AISettingsStore.swift`；`App/Settings/AISettingsTab.swift` |
+| 文案 | zh-Hans 新增约 120 条（Netcatty zh-CN 原文，按附录 F 的 Metcatty 列调整） | `Resources/Localization/zh-Hans.lproj/Localizable.strings` |
+
+验证：
+- `swift build`、`swift build -c release`、`scripts/bundle.sh` 通过；本项目 AI 新代码在 `-strict-concurrency=complete` 下 0 告警（剩余告警都在 SFTP/SSH/Terminal 旧文件）。
+- `scripts/ai-e2e.sh`：core-checks 97 项全部通过（新增 Markdown 7 组、聊天模型 6 组 + 存储 1 组）。
+- 新增 `scripts/ai-chat-selftest.sh`（Debug 构建，`METCATTY_AI_CHAT_SELFTEST`，不开窗口，设置只读不写、Key 在内存、聊天写到 /tmp 新目录）：用假端点驱动真实 `AIAgentRuntime` + `AIChatStore`，31 项全过：无提供商提示、工具调用回合、标题、用量、落盘与重读、第二轮回放、5 000 token 长回答（约 6 s 内 98 次写入，预算 ≤ 时长/60 ms）、请求中停止（1 s 内返回、无错误条、立即再发不 400）、两个聊天并行时停一个不影响另一个、运行中删除（不再写文件）、空回复、HTML 错误、输出后出错保留文本、不支持工具降级、DeepSeek 两轮、退出前 flush 全部落盘。
+- 假端点新增 `long` 场景。
+
+未做 / 已知差距：
+- **GUI 手动核对未做**（附录 F §2.19 五种状态逐项、自动滚动手感、⌘↩ 是否被菜单截走、输入法组字回车、设置页布局与 680×600 窗口）。这是阶段 4 退出条件里唯一没完成的部分，需要用户在真机界面上点一遍。
+- P1 未做：斜杠命令、导出、撤销上一轮、上下文用量环、思考深度芯片、权限芯片、拖动调高输入框、附件、历史搜索、代码块“键入到终端”（避免 D-08，暂不接）、回合结束播报之外的减少动态效果。
+- 工作区 / 全局作用域未做；没有终端标签页时面板使用 global 作用域（无主机）。
+- 标题生成用当前模型、非流式回退走同一 `AIClient`，未做 Netcatty 的 history 模式与命名偏好（P2）。
+- 设置子代理指出：保存提供商时先存 Key 再写配置，不是原子操作；自定义请求头仍无编辑界面；Base URL 变化时未清草稿里的 `modelContextWindows`。
+- `Sources/Metcatty/AI/AIAgentModel.swift` 已清空为占位注释、`Sources/MetcattyCore/AI/Wire/UnimplementedParser.swift` 无引用，按“不删文件”约定保留，由用户决定是否删除。
 
 ## 阶段 3 完成情况（2026-12-16）
 
@@ -120,7 +152,7 @@ Metcatty 现有 AI 功能（Catty Agent）存在异常，要按 Netcatty（`/Use
 
 ## 下次继续
 
-阶段 0–3 已完成。下一步是阶段 4（主文档第 10 章）：按第 3.4 节命名建状态层，按附录 F §6.1 拆视图；块级 Markdown、流式节流、自动滚动、`NSTextView` 输入框、审批卡片与工具调用组；会话持久化、历史抽屉、标题生成；设置页“提供商”子页 P0 部分；文案与本地化。主文档附 2 的裁决优先于附录原文。阶段 3 的执行层可用 `METCATTY_AI_SELFTEST` 自测回归（SSH 部分需要临时 sshd，须先征得用户同意）。
+阶段 0–4 已完成。先做阶段 4 遗留的 GUI 手动核对（见上面“未做”第一条）。然后是阶段 5（主文档第 10 章）：权限模式与芯片、黑名单 confirm 层设置页、“始终允许”与许可记忆表、审批超时；上下文压缩 P1、`/compact`、413 重试；P1 工具；思考块芯片、斜杠命令、导出、快捷消息、撤销上一轮、用量环、工作区作用域。回归：`scripts/ai-e2e.sh`（core-checks）、`scripts/ai-chat-selftest.sh`（聊天运行时）、`METCATTY_AI_SELFTEST`（执行层；SSH 部分需临时 sshd，须先征得用户同意）。
 
 ## 注意事项（规格阶段）
 

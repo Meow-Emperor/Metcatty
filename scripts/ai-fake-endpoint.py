@@ -22,6 +22,7 @@
 #   nostream  ignores "stream": true and answers with plain JSON (fallback path)
 #   midstream streams some text, then an error frame (error after output)
 #   ratelimit every other request is HTTP 429 with Retry-After: 0 (retry path)
+#   long      streams a ~5 000-token answer over ~5 s (stream throttle check)
 # Any other request with "stream": true gets the same reply as SSE chunks.
 import argparse
 import json
@@ -214,6 +215,22 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(raw)
                 return
+        if scenario == "long" and body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            for i in range(5000):
+                c = {"id": "x", "choices": [{"index": 0, "delta": {"content": "tok%d " % (i % 10)}, "finish_reason": None}]}
+                self.wfile.write(("data: " + json.dumps(c) + "\n\n").encode())
+                if i % 5 == 0:
+                    self.wfile.flush()
+                    time.sleep(0.005)
+            end = {"id": "x", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+            self.wfile.write(("data: " + json.dumps(end) + "\n\ndata: [DONE]\n\n").encode())
+            self.wfile.flush()
+            self.close_connection = True
+            return
         if scenario == "midstream" and body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

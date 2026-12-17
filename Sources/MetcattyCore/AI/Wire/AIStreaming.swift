@@ -249,11 +249,15 @@ final class InsecureTrustDelegate: NSObject, URLSessionTaskDelegate, @unchecked 
 
 // MARK: - Error classification (§7.1)
 
-public struct AIErrorInfo: Sendable, Equatable {
-    public enum Kind: String, Sendable { case requestTooLarge, gateway, html, parse, auth, rateLimit, network, timeout, unknown }
+public struct AIErrorInfo: Codable, Hashable, Sendable {
+    public enum Kind: String, Codable, Hashable, Sendable { case requestTooLarge, gateway, html, parse, auth, rateLimit, network, timeout, unknown }
     public var kind: Kind
     public var message: String
     public var retryable: Bool
+
+    public init(kind: Kind, message: String, retryable: Bool) {
+        self.kind = kind; self.message = message; self.retryable = retryable
+    }
 }
 
 public enum AIErrorClassifier {

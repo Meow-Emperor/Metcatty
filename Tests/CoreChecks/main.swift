@@ -937,8 +937,11 @@ await MainActor.run {
     run("aiHistoryRepair", aiHistoryRepair)
     runAIWireChecks()
     runAIExecChecks()
+    runMarkdownChecks()
+    runAIChatChecks()
 }
 await runAIAsyncChecks()
+await runAIChatAsyncChecks()
 // Interactive zsh / bash on a pseudo-terminal (stage 3 execution protocol).
 if CommandLine.arguments.contains("--pty") {
     runAIPTYChecks()

@@ -54,6 +54,12 @@ public final class AIAgentEngine {
     /// Only events of the current turn are forwarded.
     public var onStreamEvent: @MainActor (AIStreamEvent) -> Void = { _ in }
     public var onRunningChange: @MainActor (Bool) -> Void = { _ in }
+    /// Every message appended to the history (user, assistant replies, tool
+    /// results, results synthesized by `stop()`), in order. The app mirrors
+    /// them into the persisted chat.
+    public var onAppend: @MainActor (AIMessage) -> Void = { _ in }
+    /// Classified error of the last `.failed` event.
+    public private(set) var lastFailure: AIErrorInfo?
     /// Usage accumulated over all steps of the last turn.
     public private(set) var lastTurnUsage: AIUsage?
 
@@ -79,7 +85,7 @@ public final class AIAgentEngine {
     public func send(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard active == nil, !trimmed.isEmpty else { return false }
-        history.append(AIMessage(role: .user, content: trimmed))
+        appendHistory(AIMessage(role: .user, content: trimmed))
         let turn = Turn(generation: UUID())
         executingCallIds = []
         let task = Task { @MainActor [weak self] in
@@ -114,10 +120,29 @@ public final class AIAgentEngine {
         executingCallIds = []
         for id in AIToolHistory.openToolCallIds(in: history) {
             let text = executing.contains(id) ? AIToolHistory.cancelledWhileRunning : AIToolHistory.cancelledBeforeApproval
-            history.append(AIMessage(role: .tool, content: text, toolCallId: id))
+            appendHistory(AIMessage(role: .tool, content: text, toolCallId: id))
         }
         isRunning = false
         return handle.task
+    }
+
+    /// Replaces the history (e.g. with one rebuilt from a saved chat).
+    /// Returns false while a turn is active.
+    @discardableResult
+    public func replaceHistory(_ messages: [AIMessage]) -> Bool {
+        guard active == nil else { return false }
+        history = messages
+        return true
+    }
+
+    private func appendHistory(_ message: AIMessage) {
+        history.append(message)
+        onAppend(message)
+    }
+
+    private func fail(_ info: AIErrorInfo) {
+        lastFailure = info
+        onEvent(.failed(info.message))
     }
 
     /// Stops and clears the conversation.
@@ -146,6 +171,7 @@ public final class AIAgentEngine {
             }
         }
         lastTurnUsage = nil
+        lastFailure = nil
         let box = WeakEngine(self)
         let sink: AIClient.EventSink = { event in
             await MainActor.run {
@@ -169,7 +195,7 @@ public final class AIAgentEngine {
                     onEvent(.emptyReply(finishReason: completion.finishReason))
                     return
                 }
-                history.append(reply)
+                appendHistory(reply)
                 if !text.isEmpty { onEvent(.assistant(text)) }
 
                 guard let calls = reply.toolCalls, !calls.isEmpty else {
@@ -185,7 +211,7 @@ public final class AIAgentEngine {
                     let result = await runTool(call, turn)
                     guard isCurrent(turn) else { return }
                     executingCallIds.remove(call.id)
-                    history.append(AIMessage(role: .tool, content: result, toolCallId: call.id))
+                    appendHistory(AIMessage(role: .tool, content: result, toolCallId: call.id))
                 }
             }
             if isCurrent(turn) { onEvent(.tooManySteps) }
@@ -196,14 +222,14 @@ public final class AIAgentEngine {
             if !text.isEmpty {
                 var partial = failure.partial.message
                 partial.toolCalls = nil
-                history.append(partial)
+                appendHistory(partial)
                 onEvent(.assistant(text))
             }
-            onEvent(.failed(AIErrorClassifier.classify(failure.error).message))
+            fail(AIErrorClassifier.classify(failure.error))
         } catch {
             // Errors of a stopped/replaced turn (incl. URLError.cancelled) are not shown (D-11).
             guard isCurrent(turn), !AIClient.isCancellation(error) else { return }
-            onEvent(.failed(AIErrorClassifier.classify(error).message))
+            fail(AIErrorClassifier.classify(error))
         }
     }
 }

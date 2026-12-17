@@ -3,24 +3,30 @@
 // §7, §8): get_environment, terminal_execute, terminal_read_context,
 // tool_output_read. Every result is redacted, compressed and truncated before
 // it enters the history (§7.6); what the approval card shows is not redacted.
+// Tools act on the chat's own terminal tab (fixed per chat, appendix E §5.4
+// point 5), never on whatever tab happens to be active.
 import Foundation
 import MetcattyCore
+import SwiftUI
 
-extension AIAgentModel {
+/// Everything one tool call needs: the chat, its run state and the turn.
+@MainActor
+struct AIToolContext {
+    let session: AIChatSessionState
+    let run: AIAgentRuntime.Run
+    let turn: AIAgentEngine.Turn
+    var chatId: String { session.id }
+}
+
+extension AIAgentRuntime {
     // MARK: Scope
 
-    /// The terminal tab the agent works on: the key window's tab, else the
-    /// most recent tab with terminals.
-    var scopeTab: WorkspaceTab? {
-        appModel.activeTab.flatMap { $0.root != nil ? $0 : nil } ?? appModel.tabs.last { $0.root != nil }
-    }
+    /// Sessions the chat may address (stable order: split-tree order).
+    func scopeSessions(_ chat: AIChatSessionState) -> [TerminalSession] { tab(for: chat)?.sessions ?? [] }
 
-    /// Sessions the model may address (stable order: split-tree order).
-    var scopeSessions: [TerminalSession] { scopeTab?.sessions ?? [] }
-
-    func session(withId raw: String) -> TerminalSession? {
+    func session(withId raw: String, in chat: AIChatSessionState) -> TerminalSession? {
         let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return scopeSessions.first { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame }
+        return scopeSessions(chat).first { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame }
     }
 
     func targetName(_ session: TerminalSession) -> String {
@@ -55,26 +61,27 @@ extension AIAgentModel {
 
     // MARK: System prompt (rebuilt for every request, never stored — D-13)
 
-    func systemPrompt() -> String {
+    func systemPrompt(for chat: AIChatSessionState) -> String {
         CattySystemPrompt.build(CattyPromptContext(
             scopeType: .terminal,
-            scopeLabel: scopeTab?.title,
-            hosts: scopeSessions.map(promptHost),
+            scopeLabel: tab(for: chat)?.title,
+            hosts: scopeSessions(chat).map(promptHost),
             permissionMode: .confirm
         ))
     }
 
     // MARK: Dispatch
 
-    func handle(_ call: AIToolCall, turn: AIAgentEngine.Turn) async -> String {
+    func handle(_ call: AIToolCall, turn: AIAgentEngine.Turn, session chat: AIChatSessionState, run: Run) async -> String {
+        let ctx = AIToolContext(session: chat, run: run, turn: turn)
         let args = ToolArguments(json: call.function.arguments)
         if let problem = args.parseError { return Self.error(problem).jsonString }
         let result: JSONValue
         switch call.function.name {
-        case CattyTools.getEnvironment.name: result = getEnvironment()
-        case CattyTools.terminalReadContext.name: result = readContext(args)
-        case CattyTools.toolOutputRead.name: result = readStoredOutput(args)
-        case CattyTools.terminalExecute.name: result = await terminalExecute(args, call: call, turn: turn)
+        case CattyTools.getEnvironment.name: result = getEnvironment(ctx)
+        case CattyTools.terminalReadContext.name: result = readContext(args, ctx)
+        case CattyTools.toolOutputRead.name: result = readStoredOutput(args, ctx)
+        case CattyTools.terminalExecute.name: result = await terminalExecute(args, call: call, ctx)
         default: result = Self.error("Unknown tool \"\(call.function.name)\".")
         }
         return result.jsonString
@@ -82,17 +89,17 @@ extension AIAgentModel {
 
     static func error(_ message: String) -> JSONValue { .object(["error": .string(message)]) }
 
-    private func fit(_ value: JSONValue, _ spec: AgentToolSpec, compress: Bool = false) -> JSONValue {
+    private func fit(_ value: JSONValue, _ spec: AgentToolSpec, _ ctx: AIToolContext, compress: Bool = false) -> JSONValue {
         ToolResultFitter.fit(value, capabilityId: spec.capabilityId, maxStringChars: toolOutputMaxChars,
-                             compress: compress, store: outputStore, chatSessionId: conversationId)
+                             compress: compress, store: outputStore, chatSessionId: ctx.chatId)
     }
 
     // MARK: get_environment
 
-    func getEnvironment() -> JSONValue {
-        let sessions = scopeSessions
-        let fingerprint = conversationId + "|" + sessions.map { "\($0.id.uuidString):\($0.status == .connected)" }.joined(separator: ",")
-        if let cached = dedup.check(tool: CattyTools.getEnvironment.name, fingerprint: fingerprint) { return .string(cached) }
+    func getEnvironment(_ ctx: AIToolContext) -> JSONValue {
+        let sessions = scopeSessions(ctx.session)
+        let fingerprint = ctx.chatId + "|" + sessions.map { "\($0.id.uuidString):\($0.status == .connected)" }.joined(separator: ",")
+        if let cached = ctx.run.dedup.check(tool: CattyTools.getEnvironment.name, fingerprint: fingerprint) { return .string(cached) }
         let tools: JSONValue = .object(["terminal": .object([
             "execute": .string(CattyTools.terminalExecute.name),
             "readContext": .string(CattyTools.terminalReadContext.name),
@@ -129,16 +136,16 @@ extension AIAgentModel {
             "environment": .string("metcatty-terminal"), "description": .string(description),
             "hosts": .array(hosts), "hostCount": .number(Double(hosts.count)),
             "activePortForwardTunnels": .array([]), "tools": tools,
-        ]), CattyTools.getEnvironment)
+        ]), CattyTools.getEnvironment, ctx)
     }
 
     // MARK: terminal_read_context
 
-    func readContext(_ args: ToolArguments) -> JSONValue {
-        let sessions = scopeSessions
+    func readContext(_ args: ToolArguments, _ ctx: AIToolContext) -> JSONValue {
+        let sessions = scopeSessions(ctx.session)
         let target: TerminalSession
         if let raw = args.string("sessionId"), !raw.trimmingCharacters(in: .whitespaces).isEmpty {
-            guard let s = session(withId: raw) else { return Self.error("Terminal session \"\(raw)\" is not in the current AI scope.") }
+            guard let s = session(withId: raw, in: ctx.session) else { return Self.error("Terminal session \"\(raw)\" is not in the current AI scope.") }
             target = s
         } else if sessions.count == 1 {
             target = sessions[0]
@@ -154,7 +161,7 @@ extension AIAgentModel {
             return Self.error("Failed to read terminal context.")
         }
         let fingerprint = "\(target.id)|\(read.startLine)|\(read.endLine)|\(range)|\(TextCompression.fnv1a(read.content))"
-        if let cached = dedup.check(tool: CattyTools.terminalReadContext.name, fingerprint: fingerprint) { return .string(cached) }
+        if let cached = ctx.run.dedup.check(tool: CattyTools.terminalReadContext.name, fingerprint: fingerprint) { return .string(cached) }
         return fit(.object([
             "ok": .bool(true), "sessionId": .string(target.id.uuidString), "label": .string(targetName(target)),
             "range": .string(range), "content": .string(read.content),
@@ -163,100 +170,121 @@ extension AIAgentModel {
             "hasMoreAfter": .bool(read.hasMoreAfter), "source": .string("live"),
             "alternateScreen": .bool(read.alternateScreen), "cursorLine": .number(Double(read.cursorLine)),
             "cursorAtLineEnd": .bool(read.cursorAtLineEnd),
-        ]), CattyTools.terminalReadContext, compress: true)
+        ]), CattyTools.terminalReadContext, ctx, compress: true)
     }
 
     // MARK: tool_output_read
 
-    func readStoredOutput(_ args: ToolArguments) -> JSONValue {
+    func readStoredOutput(_ args: ToolArguments, _ ctx: AIToolContext) -> JSONValue {
         guard let handle = args.string("handleId")?.trimmingCharacters(in: .whitespacesAndNewlines), !handle.isEmpty else {
             return Self.error("handleId is required.")
         }
-        return outputStore.read(handleId: handle, chatSessionId: conversationId, mode: args.string("mode"),
+        return outputStore.read(handleId: handle, chatSessionId: ctx.chatId, mode: args.string("mode"),
                                 maxChars: args.int("maxChars"), offset: args.int("offset"), query: args.string("query"))
     }
 
     // MARK: terminal_execute
 
-    func terminalExecute(_ args: ToolArguments, call: AIToolCall, turn: AIAgentEngine.Turn) async -> JSONValue {
+    func terminalExecute(_ args: ToolArguments, call: AIToolCall, _ ctx: AIToolContext) async -> JSONValue {
         guard let sessionId = args.string("sessionId")?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionId.isEmpty,
               let command = args.string("command"), !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return Self.error("Missing sessionId or command")
         }
-        guard let session = session(withId: sessionId) else {
-            let available = scopeSessions.map(\.id.uuidString).joined(separator: ", ")
+        guard let session = session(withId: sessionId, in: ctx.session) else {
+            let available = scopeSessions(ctx.session).map(\.id.uuidString).joined(separator: ", ")
             return Self.error("Session \"\(sessionId)\" is not in the current scope. Available sessions: \(available)")
         }
-        let target = targetName(session)
+        let engine = ctx.run.engine
+        let turn = ctx.turn
+        // The card of this call (created when the reply was mirrored).
+        let card = ctx.session.toolCall(call.id) ?? {
+            let c = AIToolCallState(call: AIChatToolCall(call), run: nil)
+            ctx.session.messages.last { $0.role == .assistant }?.toolCalls.append(c)
+            return c
+        }()
+        card.target = targetName(session)
+        card.command = command   // frozen: what the user reviews is what runs
         let serial = isSerial(session)
 
-        // Blocklist BEFORE the card (spec §8.2): hard-deny never gets a card.
+        // Blocklist BEFORE the card (spec §8.2): hard-deny never gets an approval card.
         let hit = CommandBlocklist.check(command, skipShellRules: serial)
         if let hit, hit.tier == .hardDeny {
-            items.append(.command(CommandRequest(command: command, target: target, sessionId: session.id,
-                                                 state: .blocked(hit.summary))))
+            card.status = .blocked
+            card.detail = hit.summary
             return Self.blocked(hit)
         }
-        let request = CommandRequest(command: command, target: target, sessionId: session.id, warning: hit)
-        items.append(.command(request))
-        let approval = await approvals.wait(for: request.id, cancelled: .cancelled)
-        // A stop/reset may have happened while the card was waiting: never act for a stale turn.
+        card.warning = hit?.summary
+        let approvalId = UUID()
+        card.approvalId = approvalId
+        card.status = .awaitingApproval
+        ctx.session.pendingApprovals += 1
+        AccessibilityNotification.Announcement(
+            String(localized: "Waiting for approval: \(String(command.prefix(60)))")).post()
+        let approval = await ctx.run.approvals.wait(for: approvalId, cancelled: .cancelled)
+        ctx.session.pendingApprovals = max(0, ctx.session.pendingApprovals - 1)
+        card.approvalId = nil
+        // A stop / delete may have happened while the card was waiting: never act for a stale turn.
         guard engine.isCurrent(turn) else {
-            if request.state == .pending { request.state = .cancelled }
+            if !card.status.isFinished { card.status = .cancelled }
             return .string(AIToolHistory.cancelledBeforeApproval)
         }
         switch approval {
         case .cancelled:
-            request.state = .cancelled
+            card.status = .cancelled
             return .string(AIToolHistory.cancelledBeforeApproval)
         case .reject:
-            request.state = .rejected
+            card.status = .rejected
             return .string("The user rejected this command. Do not retry it; ask how to proceed.")
         case .typeIntoTerminal, .run:
             break
         }
         // Check again right before acting (rules or scope may have changed while waiting).
         if let again = CommandBlocklist.check(command, skipShellRules: serial), again.tier == .hardDeny {
-            request.state = .blocked(again.summary)
+            card.status = .blocked
+            card.detail = again.summary
             return Self.blocked(again)
         }
-        guard scopeSessions.contains(where: { $0 === session }), session.status == .connected else {
-            request.state = .failed(String(localized: "Session is not connected"))
+        guard scopeSessions(ctx.session).contains(where: { $0 === session }), session.status == .connected else {
+            card.status = .failed
+            card.detail = String(localized: "Session is not connected")
             return Self.error("Session is not connected")
         }
 
         if approval == .typeIntoTerminal {
             // Only this session (no broadcast), and no Return: the user reviews and runs it (D-08).
             session.deliverInput(ArraySlice(Array(command.utf8)))
-            request.state = .sentToTerminal
+            card.status = .typed
             return .object([
                 "typedIntoTerminal": .bool(true), "sessionId": .string(session.id.uuidString),
                 "note": .string("The command was typed into the user's interactive terminal without pressing Return, so the user can review and run it. Its output was not captured; call terminal_read_context later to see the result."),
             ])
         }
 
-        request.state = .running
-        let result = await runner.execute(command, in: session, beforeSend: { [weak self] in
-            self?.engine.isCurrent(turn) ?? false
-        }, onSent: { [weak self] in
-            self?.engine.noteToolExecuting(call.id, turn: turn)
+        card.status = .running
+        let result = await ctx.run.runner.execute(command, in: session, beforeSend: {
+            engine.isCurrent(turn)
+        }, onSent: {
+            engine.noteToolExecuting(call.id, turn: turn)
         })
-        request.invisible = result.invisible
-        request.output = [result.stdout, result.stderr].filter { !$0.isEmpty }.joined(separator: "\n")
-        if request.state == .running {
+        card.invisible = result.invisible
+        card.output = [result.stdout, result.stderr].filter { !$0.isEmpty }.joined(separator: "\n")
+        card.exitCode = result.exitCode
+        if card.status == .running {
             if result.code == "SHELL_READINESS_UNKNOWN" || result.code == "SHELL_NOT_READY" || result.code == "SESSION_BUSY" {
-                request.state = .notSent(result.code == "SHELL_READINESS_UNKNOWN"
+                card.status = .notSent
+                card.detail = result.code == "SHELL_READINESS_UNKNOWN"
                     ? String(localized: "Prompt not recognized; nothing was typed")
-                    : (result.error ?? ""))
+                    : (result.error ?? "")
             } else if result.cancelled {
-                request.state = .cancelled
+                card.status = .cancelled
             } else if let error = result.error {
-                request.state = .failed(error)
+                card.status = .failed
+                card.detail = error
             } else {
-                request.state = .done(exitCode: result.exitCode)
+                card.status = .completed
             }
         }
-        return executeResultJSON(result, command: command, sessionId: session.id.uuidString)
+        return executeResultJSON(result, command: command, sessionId: session.id.uuidString, ctx)
     }
 
     static func blocked(_ rule: BlockRule) -> JSONValue {
@@ -264,7 +292,7 @@ extension AIAgentModel {
     }
 
     /// Result shapes of spec-appendix-tools.md §2.2 / §4.4.
-    func executeResultJSON(_ result: TerminalExecResult, command: String, sessionId: String) -> JSONValue {
+    func executeResultJSON(_ result: TerminalExecResult, command: String, sessionId: String, _ ctx: AIToolContext) -> JSONValue {
         if result.code == "SHELL_READINESS_UNKNOWN" {
             // Deliberately not an error: recoverable, nothing was typed.
             return .object([
@@ -274,7 +302,7 @@ extension AIAgentModel {
         }
         let fitted = ToolResultFitter.fitTerminalOutput(
             stdout: result.stdout, stderr: result.stderr, command: command, sessionId: sessionId,
-            maxChars: toolOutputMaxChars, store: outputStore, chatSessionId: conversationId)
+            maxChars: toolOutputMaxChars, store: outputStore, chatSessionId: ctx.chatId)
         if let error = result.error {
             let message = SecretRedactor.redact(error)
             if result.stdout.isEmpty && result.stderr.isEmpty { return Self.error(message) }

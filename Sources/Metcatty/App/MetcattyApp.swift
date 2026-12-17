@@ -12,6 +12,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
+    /// Catty Agent chats are saved with a short debounce; write pending ones before quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        MainActor.assumeIsolated {
+            let chats = MetcattyApp.sharedModel.aiChats
+            guard chats.hasUnsavedChanges else { return .terminateNow }
+            Task { @MainActor in
+                await chats.flush()
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             // Running session logs are flushed before the process goes away.

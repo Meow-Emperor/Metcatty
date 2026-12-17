@@ -189,34 +189,7 @@ final class AppSettings {
 
     var appLockEnabled: Bool { didSet { defaults.set(appLockEnabled, forKey: "security.appLock") } }
 
-    // MARK: Catty Agent provider
-    /// One configuration per provider preset (id = provider id); secrets live in the Keychain.
-    var aiProviders: [String: ProviderConfig] {
-        didSet { defaults.set(try? JSONEncoder().encode(aiProviders), forKey: "ai.providers") }
-    }
-    var aiActiveProvider: AIProviderId { didSet { defaults.set(aiActiveProvider.rawValue, forKey: "ai.activeProvider") } }
-
-    /// The active provider configuration (created from its preset on first use).
-    var aiProvider: ProviderConfig {
-        get { aiProviders[aiActiveProvider.rawValue] ?? ProviderConfig(id: aiActiveProvider.rawValue, providerId: aiActiveProvider) }
-        set { aiProviders[newValue.id] = newValue }
-    }
-
-    /// Migrates the stage-1 single endpoint (ai.baseURL / ai.model) into a "custom" provider.
-    private static func loadAIProviders(_ d: UserDefaults) -> ([String: ProviderConfig], AIProviderId) {
-        if let data = d.data(forKey: "ai.providers"),
-           let saved = try? JSONDecoder().decode([String: ProviderConfig].self, from: data) {
-            let active = d.string(forKey: "ai.activeProvider").flatMap(AIProviderId.init(rawValue:)) ?? .openai
-            return (saved, active)
-        }
-        if let legacyURL = d.string(forKey: "ai.baseURL") {
-            var custom = ProviderConfig(id: AIProviderId.custom.rawValue, providerId: .custom, style: .openai,
-                                        baseURL: legacyURL, defaultModel: d.string(forKey: "ai.model") ?? "gpt-4o-mini")
-            custom.openaiApi = .chat
-            return ([custom.id: custom], .custom)
-        }
-        return ([:], .openai)
-    }
+    // Catty Agent settings live in AISettingsStore (Sources/Metcatty/AI/Model).
 
     /// "system", "zh-Hans" or "en". Stored as the app-level `AppleLanguages`
     /// override so Bundle / String(localized:) pick it up on next launch;
@@ -278,9 +251,6 @@ final class AppSettings {
         autoReconnectAttempts = ra > 0 ? ra : 5
         restoreSessions = d.object(forKey: "app.restoreSessions") as? Bool ?? true
         appLockEnabled = d.bool(forKey: "security.appLock")
-        let ai = Self.loadAIProviders(d)
-        aiProviders = ai.0
-        aiActiveProvider = ai.1
         let lang = d.string(forKey: "app.language") ?? "system"
         language = lang
         launchLanguage = lang

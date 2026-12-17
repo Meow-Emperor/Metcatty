@@ -241,7 +241,16 @@ enum AIExecSelfTestLauncher {
     /// Starts the self test when the environment asks for it; returns false otherwise.
     @MainActor
     static func runIfRequested() -> Bool {
-        guard let dir = ProcessInfo.processInfo.environment["METCATTY_AI_SELFTEST"], !dir.isEmpty else { return false }
+        let env = ProcessInfo.processInfo.environment
+        if let dir = env["METCATTY_AI_CHAT_SELFTEST"], !dir.isEmpty, let endpoint = env["METCATTY_AI_CHAT_ENDPOINT"] {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            let test = AIChatSelfTest(outDir: URL(fileURLWithPath: dir), endpoint: endpoint)
+            Task { @MainActor in await test.run() }
+            app.run()
+            return true
+        }
+        guard let dir = env["METCATTY_AI_SELFTEST"], !dir.isEmpty else { return false }
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
         let test = AIExecSelfTest(outDir: URL(fileURLWithPath: dir))
