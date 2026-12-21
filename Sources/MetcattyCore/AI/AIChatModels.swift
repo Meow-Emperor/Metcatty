@@ -102,11 +102,15 @@ public struct AIToolRunInfo: Codable, Hashable, Sendable {
     public var detail: String?
     /// Confirm-tier blocklist rule summary (red card, click-only approval).
     public var warning: String?
+    /// What a non-command tool (SFTP, port forwarding, …) will do, shown on its approval card.
+    public var summary: String?
 
     public init(status: AIToolRunStatus, target: String? = nil, command: String? = nil, output: String? = nil,
-                exitCode: Int? = nil, invisible: Bool? = nil, detail: String? = nil, warning: String? = nil) {
+                exitCode: Int? = nil, invisible: Bool? = nil, detail: String? = nil, warning: String? = nil,
+                summary: String? = nil) {
         self.status = status; self.target = target; self.command = command; self.output = output
         self.exitCode = exitCode; self.invisible = invisible; self.detail = detail; self.warning = warning
+        self.summary = summary
     }
 }
 
@@ -155,6 +159,23 @@ public enum AIChatNotice: String, Codable, Hashable, Sendable {
     case noProvider
     /// No model configured (no request sent).
     case noModel
+    /// The user ran /compact and older messages were summarized.
+    case compacted
+    /// The last turn was removed (undo); tool side effects are not undone.
+    case undone
+}
+
+/// Persisted result of `/compact`: messages with these ids are replaced in the
+/// wire history by the summary pair (appendix E §4.10). The panel still shows
+/// the original messages.
+public struct AIContextCompactionRecord: Codable, Hashable, Sendable {
+    public var summary: String
+    public var compactedMessageIds: [String]
+    public var createdAt: Date
+
+    public init(summary: String, compactedMessageIds: [String], createdAt: Date = Date()) {
+        self.summary = summary; self.compactedMessageIds = compactedMessageIds; self.createdAt = createdAt
+    }
 }
 
 public struct AIChatMessage: Codable, Hashable, Sendable, Identifiable {
@@ -231,11 +252,15 @@ public struct AIChatSession: Codable, Identifiable, Sendable {
     public var messages: [AIChatMessage]
     public var createdAt: Date
     public var updatedAt: Date
+    /// `/compact` summary (older messages replaced in the wire history only).
+    public var contextCompaction: AIContextCompactionRecord?
 
     public init(id: String = UUID().uuidString, title: String = AISessionTitle.placeholder, scope: AISessionScope,
-                messages: [AIChatMessage] = [], createdAt: Date = Date(), updatedAt: Date = Date()) {
+                messages: [AIChatMessage] = [], createdAt: Date = Date(), updatedAt: Date = Date(),
+                contextCompaction: AIContextCompactionRecord? = nil) {
         self.id = id; self.title = title; self.agentId = "catty"; self.scope = scope
         self.messages = messages; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.contextCompaction = contextCompaction
     }
 
     public var lastMessageAt: Date { messages.last?.timestamp ?? updatedAt }
@@ -272,13 +297,15 @@ public enum AIChatReplay {
     /// calls are dropped); assistant messages that end up with neither text
     /// nor tool calls (error / notice rows) are skipped. The result is then
     /// passed through `AIToolHistory.repair` as a last safety net.
-    public static func wireHistory(_ messages: [AIChatMessage]) -> [AIMessage] {
+    public static func wireHistory(_ messages: [AIChatMessage], compaction: AIContextCompactionRecord? = nil) -> [AIMessage] {
+        let skipped = Set(compaction?.compactedMessageIds ?? [])
         var answered: Set<String> = []
         for m in messages where m.role == .tool {
             for r in m.toolResults ?? [] { answered.insert(r.toolCallId) }
         }
         var out: [AIMessage] = []
         for m in messages {
+            if skipped.contains(m.id) { continue }
             switch m.role {
             case .system:
                 continue
@@ -303,7 +330,24 @@ public enum AIChatReplay {
                 }
             }
         }
+        if let compaction, !compaction.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            out = AIContextCompaction.compactedPrefixMessages(summary: compaction.summary) + out
+        }
         return AIToolHistory.repair(out)
+    }
+
+    /// Safe split point over persisted messages for `/compact`: everything
+    /// before the returned index gets summarized; the tail keeps at least
+    /// `protectRecent` messages and never starts inside a tool result.
+    public static func compactionSplitIndex(_ messages: [AIChatMessage], protectRecent: Int = 10,
+                                            skipping: Set<String> = []) -> Int? {
+        let active = messages.filter { !skipping.contains($0.id) && $0.role != .system }
+        guard active.count > max(protectRecent, 0), protectRecent >= 0 else { return nil }
+        var cut = active.count - protectRecent
+        while cut > 0, active[cut].role == .tool { cut -= 1 }
+        guard cut > 0 else { return nil }
+        let targetId = active[cut].id
+        return messages.firstIndex { $0.id == targetId }
     }
 }
 

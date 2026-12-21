@@ -20,7 +20,13 @@ public struct AITimeouts: Sendable, Equatable {
 public struct AIStreamFailure: Error, LocalizedError, Sendable {
     public var partial: AICompletion
     public var error: AIProviderError
+    /// Set when the connection itself broke mid-stream (keeps the "network" classification).
+    public var network: URLError? = nil
     public var errorDescription: String? { error.errorDescription }
+
+    public init(partial: AICompletion, error: AIProviderError, network: URLError? = nil) {
+        self.partial = partial; self.error = error; self.network = network
+    }
 }
 
 extension AIClient {
@@ -89,15 +95,6 @@ extension AIClient {
 
     // MARK: One HTTP stream
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 120
-        config.timeoutIntervalForResource = 30 * 60
-        config.httpCookieStorage = nil
-        config.urlCache = nil
-        return URLSession(configuration: config)
-    }()
-
     func makeRequest(messages: [AIMessage], includeTools: Bool) throws -> URLRequest {
         let codec = target.codec
         let opts = options(stream: true, includeTools: includeTools)
@@ -125,7 +122,7 @@ extension AIClient {
                 throw AIProviderError(status: 504, message: "AI stream total deadline exceeded after \(Int(timeouts.total * 1000)) ms")
             }
             group.addTask {
-                let (bytes, response) = try await Self.session.bytes(for: request, delegate: delegate)
+                let (bytes, response) = try await AIHTTPTransport.stream.bytes(for: request, delegate: delegate)
                 let http = response as? HTTPURLResponse
                 let status = http?.statusCode ?? 0
                 guard (200..<300).contains(status) else {
@@ -164,9 +161,10 @@ extension AIClient {
                             }
                         }
                     }
-                } catch let error as AIProviderError where accumulator.didOutput {
-                    // Error frames after output never retry; surface them with the partial reply.
-                    throw AIStreamFailure(partial: accumulator.completion(replaySource: source), error: error)
+                } catch where accumulator.didOutput {
+                    // Failures after output never retry (a retry would replay the
+                    // deltas already shown); surface them with the partial reply.
+                    throw Self.failureAfterOutput(error, partial: accumulator.completion(replaySource: source))
                 }
                 if mode == false {
                     try await deliver(try Self.parsePlainBody(plainBody, status: status, parser: &parser))
@@ -180,6 +178,19 @@ extension AIClient {
             }
             return completion
         }
+    }
+
+    /// Error raised while reading a stream that already produced output.
+    /// Provider errors and broken connections become `AIStreamFailure` (never
+    /// retried); cancellation and everything else pass through unchanged.
+    static func failureAfterOutput(_ error: Error, partial: AICompletion) -> Error {
+        if error is AIStreamFailure || AIClient.isCancellation(error) { return error }
+        if let e = error as? AIProviderError { return AIStreamFailure(partial: partial, error: e) }
+        if let url = error as? URLError {
+            return AIStreamFailure(partial: partial, error: AIProviderError(status: nil, message: url.localizedDescription),
+                                   network: url)
+        }
+        return error
     }
 
     /// A 2xx body that is not SSE: an error object, a non-streaming JSON reply
@@ -284,7 +295,7 @@ public enum AIErrorClassifier {
         if status == 429 {
             return AIErrorInfo(kind: .rateLimit, message: String(localized: "Rate limited or out of quota (HTTP 429). Wait a moment or check your plan.\n\nRaw: \(sanitized)"), retryable: true)
         }
-        if let url = error as? URLError {
+        if let url = (error as? URLError) ?? (error as? AIStreamFailure)?.network {
             if url.code == .timedOut {
                 return AIErrorInfo(kind: .timeout, message: String(localized: "The AI provider did not respond in time.\n\nRaw: \(sanitized)"), retryable: true)
             }

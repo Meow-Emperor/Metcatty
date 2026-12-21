@@ -224,6 +224,22 @@ public final class SFTPClient: Sendable {
         
         return attributes.attributes
     }
+
+    /// Get the attributes of `filePath` without following a final symlink
+    /// (SFTP LSTAT). Used to detect links so recursive delete never walks
+    /// through them.
+    public func getLinkAttributes(
+        at filePath: String
+    ) async throws -> SFTPFileAttributes {
+        let response = try await sendRequest(.lstat(.init(
+            requestId: allocateRequestId(),
+            path: filePath
+        )))
+        guard case .attributes(let attributes) = response else {
+            throw SFTPError.invalidResponse
+        }
+        return attributes.attributes
+    }
     
     /// Open a file at the specified path on the SFTP server.
     ///

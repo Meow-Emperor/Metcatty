@@ -200,7 +200,7 @@ func aiReasoningReplayRule() throws {
     check(wire[0]["reasoning_content"] == nil)
 
     let body = try jsonObject(try AIClient(config: AIConfig(baseURL: "", model: "m", apiKey: "")).requestBody(messages: history))
-    check((body["tools"] as? [Any])?.count == CattyTools.p0.count)
+    check((body["tools"] as? [Any])?.count == CattyTools.all.count)
     check(body["model"] as? String == "m")
 }
 
@@ -482,5 +482,15 @@ func runAIEndToEnd(base: String) async {
     await runAsync("e2e HTTP 429 is retried before output") {
         let (_, events, tools) = await turn("ratelimit")
         check(tools == 1 && events == [.assistant("All good.")])
+    }
+    await runAsync("e2e connection lost after output: no replay, partial kept, network error") {
+        let start = Date()
+        let (engine, events, _) = await turn("dropstream")
+        // A retry would wait 2 s + 4 s and replay the deltas already shown.
+        check(Date().timeIntervalSince(start) < 2)
+        check(events.first == .assistant("Partial answer"))
+        guard case .failed(let m)? = events.last else { return check(false) }
+        check(m.contains("Could not reach the AI provider"))
+        check(engine.history.last?.content == "Partial answer")
     }
 }

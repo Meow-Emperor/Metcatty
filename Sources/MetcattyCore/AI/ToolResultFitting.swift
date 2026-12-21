@@ -191,6 +191,20 @@ public final class ToolOutputStore {
         return id
     }
 
+    /// Stores `content` unless an identical entry for the same chat and
+    /// capability is still cached; returns the existing handle in that case.
+    @discardableResult
+    public func storeIfAbsent(chatSessionId: String, capabilityId: String, content: String) -> String {
+        purge()
+        let kept = content.count > Self.maxHandleChars ? String(content.suffix(Self.maxHandleChars)) : content
+        if let existing = entries.first(where: {
+            $0.chatSessionId == chatSessionId && $0.capabilityId == capabilityId && $0.content == kept
+        }) {
+            return existing.id
+        }
+        return store(chatSessionId: chatSessionId, capabilityId: capabilityId, content: content)
+    }
+
     public func entry(_ id: String) -> Entry? {
         purge()
         return entries.first { $0.id == id }
@@ -341,7 +355,7 @@ public enum ToolResultFitter {
             let id = store.store(chatSessionId: chatSessionId, capabilityId: capabilityId, content: text)
             let field = path.isEmpty ? "value" : path
             return .string(TextCompression.truncateHeadTail(text, maxChars: maxStringChars)
-                + "\n\n[tool output handle: capability=\(capabilityId) field=\(field) chars=\(total) truncated for model context handleId=\(id) restartPersistence=unavailable (read before closing the app)]")
+                + "\n\n[tool output handle: capability=\(capabilityId) field=\(field) chars=\(total) truncated for model context handleId=\(id) restartPersistence=unavailable (kept 30 minutes while the app is open, read soon)]")
         case .array(let items):
             return .array(items.enumerated().map { index, item in
                 fit(item, capabilityId: capabilityId, maxStringChars: maxStringChars, compress: compress,
@@ -372,7 +386,7 @@ public enum ToolResultFitter {
         guard out.count > maxChars || err.count > stderrLimit else { return (out, err, safeCommand, nil) }
         let full = "command: \(safeCommand)\n\nstdout:\n\(out)\n\nstderr:\n\(err)"
         let id = store.store(chatSessionId: chatSessionId, capabilityId: "terminal.execute", content: full)
-        let note = "\n\n[output handle: session=\(sessionId) command=\(safeCommand) stdout=\(out.count) chars truncated for model context handleId=\(id) restartPersistence=unavailable (read before closing the app)]"
+        let note = "\n\n[output handle: session=\(sessionId) command=\(safeCommand) stdout=\(out.count) chars truncated for model context handleId=\(id) restartPersistence=unavailable (kept 30 minutes while the app is open, read soon)]"
         let fittedOut = TextCompression.truncateHeadTail(out, maxChars: maxChars) + note
         let fittedErr = err.isEmpty ? err : TextCompression.truncateHeadTail(err, maxChars: stderrLimit) + note
         return (fittedOut, fittedErr, safeCommand, id)
@@ -393,6 +407,16 @@ public final class ToolResultDedup {
         if seen.contains(key) { return "[cached] same as turn 1 for \(tool)" }
         seen.insert(key)
         return nil
+    }
+
+    /// True when this fingerprint was already read this turn (does not record).
+    public func isSeen(tool: String, fingerprint: String) -> Bool {
+        seen.contains("\(tool)|\(fingerprint)")
+    }
+
+    /// Records a fingerprint after the read succeeded.
+    public func record(tool: String, fingerprint: String) {
+        seen.insert("\(tool)|\(fingerprint)")
     }
 
     public func reset() { seen = [] }

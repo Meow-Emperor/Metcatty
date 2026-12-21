@@ -23,10 +23,12 @@
 #   midstream streams some text, then an error frame (error after output)
 #   ratelimit every other request is HTTP 429 with Retry-After: 0 (retry path)
 #   long      streams a ~5 000-token answer over ~5 s (stream throttle check)
+#   dropstream two deltas, then the connection dies mid-body (connection lost after output)
 # Any other request with "stream": true gets the same reply as SSE chunks.
 import argparse
 import json
 import os
+import socket
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -242,6 +244,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b'data: {"error":{"message":"upstream connection reset","type":"server_error"}}\n\n')
             self.wfile.flush()
             self.close_connection = True
+            return
+        if scenario == "dropstream" and body.get("stream"):
+            # Connection dies mid-body (declared length never arrives): the
+            # client sees NSURLErrorNetworkConnectionLost after the first deltas.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            for piece in ["Partial ", "answer"]:
+                c = {"id": "x", "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}
+                self.wfile.write(("data: " + json.dumps(c) + "\n\n").encode())
+            self.wfile.flush()
+            time.sleep(0.2)
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
             return
         if isinstance(payload, str):
             self.send_body(status, payload, content_type or "text/plain")

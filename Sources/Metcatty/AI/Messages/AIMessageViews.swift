@@ -232,6 +232,8 @@ struct AINoticeView: View {
         case .toolsDisabled: "This model does not support tool calls; switched to plain chat."
         case .noProvider: "No AI provider is configured. Go to **Settings → Catty Agent → Providers** to add and enable a provider."
         case .noModel: "No default model — set one in Settings → Catty Agent → Providers."
+        case .compacted: "Earlier messages were summarized to free up context."
+        case .undone: "The last turn was removed. Side effects of tools that already ran are not undone."
         }
     }
 }

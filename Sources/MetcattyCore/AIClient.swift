@@ -254,8 +254,8 @@ public struct AIClient: Sendable {
         self.init(target: AIProviderResolver.resolve(provider, model: config.model, apiKey: config.apiKey))
     }
 
-    /// Tools exposed to the model: the P0 Catty set (docs/ai/netcatty-catty-spec.md §7.1).
-    public static let defaultTools: [AIToolSpec] = CattyTools.p0.map(\.wireSpec)
+    /// Tools exposed to the model: the P0 + P1 Catty set (docs/ai/netcatty-catty-spec.md §7.1).
+    public static let defaultTools: [AIToolSpec] = CattyTools.all.map(\.wireSpec)
 
     /// Chat Completions `messages`. Reasoning and pass-through fields are only
     /// replayed on assistant messages that carry tool calls or follow a tool

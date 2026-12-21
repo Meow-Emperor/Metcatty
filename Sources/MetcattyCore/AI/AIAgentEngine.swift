@@ -225,7 +225,7 @@ public final class AIAgentEngine {
                 appendHistory(partial)
                 onEvent(.assistant(text))
             }
-            fail(AIErrorClassifier.classify(failure.error))
+            fail(AIErrorClassifier.classify(failure))
         } catch {
             // Errors of a stopped/replaced turn (incl. URLError.cancelled) are not shown (D-11).
             guard isCurrent(turn), !AIClient.isCancellation(error) else { return }

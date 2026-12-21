@@ -6,7 +6,7 @@ import MetcattyCore
 import SwiftUI
 
 struct AISettingsTab: View {
-    private enum Page: Hashable { case providers, chat }
+    private enum Page: Hashable { case providers, chat, security }
 
     @ViewState private var page: Page = .providers
 
@@ -15,6 +15,7 @@ struct AISettingsTab: View {
             Picker("Catty Agent Settings", selection: $page) {
                 Text("Providers").tag(Page.providers)
                 Text("Chat").tag(Page.chat)
+                Text("Security").tag(Page.security)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -24,6 +25,7 @@ struct AISettingsTab: View {
             switch page {
             case .providers: AIProvidersPage()
             case .chat: AIChatSettingsPage()
+            case .security: AISecuritySettingsPage()
             }
         }
     }
@@ -590,6 +592,7 @@ private struct AIProviderEditor: View {
 
 private struct AIChatSettingsPage: View {
     @Environment(AppModel.self) private var model
+    @ViewState private var editor: AIQuickMessage?
 
     var body: some View {
         @Bindable var s = model.aiSettings
@@ -604,7 +607,384 @@ private struct AIChatSettingsPage: View {
                 Text("Older messages are removed from saved chats beyond this limit.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            Section {
+                let sorted = s.quickMessages.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+                if sorted.isEmpty {
+                    Text("No quick messages yet. Add one to insert saved text with /slug in the chat composer.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(sorted) { item in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                HStack(spacing: 6) {
+                                    Text(verbatim: item.name).font(.callout)
+                                    Text(verbatim: "/" + item.slug).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                }
+                                Text(verbatim: item.description ?? item.content.components(separatedBy: .newlines).prefix(2).joined(separator: " "))
+                                    .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                            Spacer()
+                            Button { editor = item } label: { Image(systemName: "pencil") }
+                                .buttonStyle(.borderless)
+                                .help("Edit quick message")
+                                .accessibilityLabel("Edit quick message")
+                            Button { s.quickMessages.removeAll { $0.id == item.id } } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                                .help("Delete quick message")
+                                .accessibilityLabel("Delete quick message")
+                        }
+                    }
+                }
+                Button("Add Quick Message") {
+                    editor = AIQuickMessage(id: "", name: "", slug: "", content: "", description: nil)
+                }
+                .controlSize(.small)
+            } header: {
+                Text("Quick Messages")
+            }
         }
         .formStyle(.grouped)
+        .sheet(item: $editor) { item in
+            AIQuickMessageEditor(message: item, all: s.quickMessages) { saved in
+                if let idx = s.quickMessages.firstIndex(where: { $0.id == item.id && !item.id.isEmpty }) {
+                    s.quickMessages[idx] = saved
+                } else {
+                    s.quickMessages.append(saved)
+                }
+            }
+        }
+    }
+}
+
+private struct AIQuickMessageEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let message: AIQuickMessage
+    let all: [AIQuickMessage]
+    let onSave: (AIQuickMessage) -> Void
+    @ViewState private var name: String
+    @ViewState private var slug: String
+    @ViewState private var slugTouched: Bool
+    @ViewState private var summary: String
+    @ViewState private var content: String
+    @ViewState private var error: String?
+
+    init(message: AIQuickMessage, all: [AIQuickMessage], onSave: @escaping (AIQuickMessage) -> Void) {
+        self.message = message
+        self.all = all
+        self.onSave = onSave
+        _name = State(initialValue: message.name)
+        _slug = State(initialValue: message.slug)
+        _slugTouched = State(initialValue: !message.slug.isEmpty)
+        _summary = State(initialValue: message.description ?? "")
+        _content = State(initialValue: message.content)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(message.id.isEmpty ? "Add Quick Message" : "Edit Quick Message").font(.headline)
+            TextField("Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .onChange(of: name) { _, new in
+                    // Regenerate the slug while the name is edited (first
+                    // character onward), unless the user edited the slug.
+                    if !slugTouched { slug = AIQuickMessages.normalizeSlug(new) }
+                }
+            HStack {
+                Text("/").foregroundStyle(.secondary)
+                TextField("command", text: $slug)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.callout.monospaced())
+                    .onChange(of: slug) { _, new in
+                        // A slug regenerated from the name does not count as a
+                        // manual edit (otherwise only the first character would
+                        // ever update the slug).
+                        if new != AIQuickMessages.normalizeSlug(name) { slugTouched = true }
+                    }
+            }
+            TextField("Description (optional)", text: $summary).textFieldStyle(.roundedBorder)
+            Text("Content").font(.caption).foregroundStyle(.secondary)
+            TextEditor(text: $content)
+                .font(.callout.monospaced())
+                .frame(minHeight: 110)
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(.separator))
+            if let error {
+                Text(verbatim: error).font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(16)
+        .frame(width: 480, height: 360)
+    }
+
+    private func save() {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty else { error = String(localized: "Enter a name."); return }
+        let s = AIQuickMessages.normalizeSlug(slug)
+        if AIQuickMessages.reservedSlugs.contains(s) {
+            error = String(localized: "That command name is reserved for a system command.")
+            return
+        }
+        guard AIQuickMessages.isValidSlug(s) else { error = String(localized: "The command must use lowercase letters, digits and single dashes."); return }
+        let c = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !c.isEmpty else { error = String(localized: "Enter the text to insert."); return }
+        if all.contains(where: { $0.slug == s && $0.id != message.id }) {
+            error = String(localized: "Another quick message already uses /\(s).")
+            return
+        }
+        if message.id.isEmpty && all.count >= AIQuickMessages.maxItems {
+            error = String(localized: "You can keep at most 200 quick messages.")
+            return
+        }
+        let desc = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        var saved = message
+        saved.name = String(n.prefix(AIQuickMessages.maxName))
+        saved.slug = s
+        saved.content = String(c.prefix(AIQuickMessages.maxContent))
+        saved.description = desc.isEmpty ? nil : String(desc.prefix(AIQuickMessages.maxDescription))
+        onSave(saved)
+        dismiss()
+    }
+}
+
+// MARK: - Security page
+
+private struct AISecuritySettingsPage: View {
+    @Environment(AppModel.self) private var model
+    @ViewState private var addingRule = false
+    @ViewState private var addingGrant = false
+
+    var body: some View {
+        @Bindable var s = model.aiSettings
+        Form {
+            Section {
+                Picker("Permission mode", selection: $s.permissionMode) {
+                    Text("Observer - Read only, no actions").tag(AIPermissionMode.observer)
+                    Text("Confirm - Ask before actions").tag(AIPermissionMode.confirm)
+                    Text("Auto - Execute freely").tag(AIPermissionMode.auto)
+                }
+                Text("Controls how the AI interacts with your terminal sessions. Observer mode blocks write operations. Confirm mode asks before running write operations; you can remember matching approvals below. Auto mode executes everything except commands that match the blocklist.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("Permission Mode")
+            }
+
+            Section {
+                Stepper("Maximum tool iterations: \(s.maxIterations)", value: $s.maxIterations, in: 1...1000)
+                Stepper("Tool output limit: \(s.toolOutputMaxChars) characters", value: $s.toolOutputMaxChars, in: 2_000...200_000, step: 1_000)
+                TextField("Command timeout (seconds)", value: $s.commandTimeout, format: .number)
+                TextField("Model response idle timeout (seconds)", value: $s.responseIdleTimeout, format: .number)
+                Text("Approval requests time out after 5 minutes without interaction, or 15 minutes in total. They are rejected, never approved automatically.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                Text("Limits")
+            }
+
+            Section {
+                ForEach(CommandBlocklist.confirm) { rule in
+                    Toggle(isOn: Binding(
+                        get: { !s.disabledBlockBuiltIns.contains(rule.id) },
+                        set: { on in
+                            if on { s.disabledBlockBuiltIns.remove(rule.id) } else { s.disabledBlockBuiltIns.insert(rule.id) }
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(verbatim: rule.id).font(.callout)
+                            Text(verbatim: rule.summary).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Text("Commands matching these rules always need a click approval, even in Auto mode, and can never be “always allowed”. Built-in hard-deny rules (fork bombs, disk formatting, deleting / or ~, …) are always refused and cannot be changed.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: {
+                HStack {
+                    Text("Command Blocklist")
+                    Spacer()
+                    Button("Add Rule") { addingRule = true }.controlSize(.small)
+                }
+            }
+
+            if !s.userBlockRules.isEmpty {
+                Section {
+                    ForEach(s.userBlockRules) { rule in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(verbatim: rule.pattern).font(.caption.monospaced())
+                                Text(verbatim: "\(rule.tier == .hardDeny ? String(localized: "Deny") : String(localized: "Confirm")) · \(rule.summary)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { s.userBlockRules.removeAll { $0.id == rule.id } } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                                .help("Remove Rule")
+                                .accessibilityLabel("Remove Rule")
+                        }
+                    }
+                } header: {
+                    Text("Custom Rules")
+                }
+            }
+
+            Section {
+                if s.permissionGrants.isEmpty {
+                    Text("No saved rules yet. Approve a tool with “Always allow”, or add one manually.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    ForEach(s.permissionGrants) { grant in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(verbatim: grant.capabilityId).font(.callout)
+                                Text(verbatim: grantSummary(grant)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button { s.permissionGrants.removeAll { $0.id == grant.id } } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                                .help("Remove Rule")
+                                .accessibilityLabel("Remove Rule")
+                        }
+                    }
+                }
+                Button("Add Rule") { addingGrant = true }.controlSize(.small)
+            } header: {
+                Text("Permission Memory")
+            }
+        }
+        .formStyle(.grouped)
+        .sheet(isPresented: $addingRule) { AIAddBlockRuleSheet(store: model.aiSettings) }
+        .sheet(isPresented: $addingGrant) { AIAddGrantSheet(store: model.aiSettings, hosts: model.vault.hosts) }
+    }
+
+    private func grantSummary(_ grant: PermissionGrant) -> String {
+        var parts: [String] = []
+        parts.append(grant.commandPattern ?? String(localized: "any command"))
+        if let host = grant.hostId {
+            let name = model.vault.host(id: host)?.displayName ?? host
+            parts.append(String(localized: "this host: \(name)"))
+        } else {
+            parts.append(String(localized: "all hosts"))
+        }
+        if let note = grant.note, !note.isEmpty { parts.append(note) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct AIAddBlockRuleSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let store: AISettingsStore
+    @ViewState private var pattern = ""
+    @ViewState private var summary = ""
+    @ViewState private var tier: BlockTier = .confirm
+
+    private var valid: Bool { CommandBlocklist.isUsablePattern(pattern) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Blocklist Rule").font(.headline)
+            Picker("Action", selection: $tier) {
+                Text("Always deny").tag(BlockTier.hardDeny)
+                Text("Always ask for approval").tag(BlockTier.confirm)
+            }
+            TextField("Regular expression", text: $pattern, prompt: Text(verbatim: #"\bterraform\s+destroy\b"#))
+                .textFieldStyle(.roundedBorder)
+                .font(.callout.monospaced())
+            TextField("Description (shown on the approval card)", text: $summary)
+                .textFieldStyle(.roundedBorder)
+            Text("Uses NSRegularExpression, case-insensitive. A rule must not match an empty string.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !pattern.trimmingCharacters(in: .whitespaces).isEmpty && !valid {
+                Text("Invalid regular expression (or it matches every command).")
+                    .font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Add") { add() }.keyboardShortcut(.defaultAction).disabled(!valid)
+            }
+        }
+        .padding(16)
+        .frame(width: 440)
+    }
+
+    private func add() {
+        let trimmedPattern = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rule = BlockRule(id: "U.\(UUID().uuidString.prefix(8).lowercased())", pattern: trimmedPattern,
+                             tier: tier, summary: trimmedSummary.isEmpty ? trimmedPattern : trimmedSummary,
+                             builtIn: false)
+        store.userBlockRules.append(rule)
+        dismiss()
+    }
+}
+
+private struct AIAddGrantSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let store: AISettingsStore
+    let hosts: [Host]
+    @ViewState private var capability = "terminal.execute"
+    @ViewState private var commandPattern = ""
+    @ViewState private var hostId = ""
+    @ViewState private var note = ""
+
+    /// Capabilities whose tool always runs a shell command: a rule without a
+    /// command pattern could never match, so require one.
+    private var needsCommandPattern: Bool {
+        ["terminal.execute", "terminal.start", "vault.snippets.run"].contains(capability)
+    }
+    private var canAdd: Bool {
+        !needsCommandPattern || !commandPattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private static let capabilities = [
+        "terminal.execute", "terminal.start", "terminal.stop", "terminal.poll",
+        "sftp.write", "sftp.mkdir", "sftp.delete", "sftp.rename", "sftp.chmod",
+        "sftp.download", "sftp.upload", "vault.snippets.run",
+        "portforward.start", "portforward.stop", "session.reconnect", "session.close",
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Permission Rule").font(.headline)
+            Picker("Capability", selection: $capability) {
+                ForEach(Self.capabilities, id: \.self) { Text(verbatim: $0).tag($0) }
+            }
+            TextField("Command pattern (optional, e.g. systemctl status *)", text: $commandPattern)
+                .textFieldStyle(.roundedBorder)
+                .font(.callout.monospaced())
+            Picker("Applies to", selection: $hostId) {
+                Text("All hosts").tag("")
+                ForEach(hosts) { h in Text(verbatim: h.displayName).tag(h.id) }
+            }
+            TextField("Note (optional)", text: $note).textFieldStyle(.roundedBorder)
+            Text("A command rule only allows commands in which every grantable segment matches the pattern. Commands containing command substitution are never covered.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !canAdd {
+                Text("Enter a command pattern: this capability always runs a command, and a rule without a pattern would never match.")
+                    .font(.caption).foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Add") { add() }.keyboardShortcut(.defaultAction).disabled(!canAdd)
+            }
+        }
+        .padding(16)
+        .frame(width: 460)
+    }
+
+    private func add() {
+        let pattern = commandPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let now = Date()
+        let grant = PermissionGrant(
+            id: "grant_\(Int(now.timeIntervalSince1970 * 1000))_\(String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(6)).lowercased())",
+            capabilityId: capability,
+            hostId: hostId.isEmpty ? nil : hostId,
+            commandPattern: pattern.isEmpty ? nil : pattern,
+            createdAt: now.timeIntervalSince1970 * 1000,
+            note: note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : note)
+        store.permissionGrants.append(grant)
+        dismiss()
     }
 }

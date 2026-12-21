@@ -252,6 +252,11 @@ func aiErrorClassification() {
     check(kind(AIProviderError(status: 401, message: "Invalid API key")) == .auth)
     check(kind(AIProviderError(status: 429, message: "slow down")) == .rateLimit)
     check(kind(URLError(.notConnectedToInternet)) == .network)
+    let partial = AICompletion(message: AIMessage(role: .assistant, content: "Partial"))
+    let dropped = AIStreamFailure(partial: partial, error: AIProviderError(status: nil, message: "The network connection was lost."),
+                                  network: URLError(.networkConnectionLost))
+    check(kind(dropped) == .network && AIErrorClassifier.classify(dropped).retryable)
+    check(kind(AIStreamFailure(partial: partial, error: AIProviderError(status: 429, message: "slow"))) == .rateLimit)
     check(kind(NSError(domain: "x", code: 1, userInfo: [NSLocalizedDescriptionKey: "HTTP 504: upstream"])) == .gateway)
     check(AIErrorClassifier.sanitize("see /Users/zzz/secret.txt and https://h/x?api_key=abc") == "see <path> and <url-redacted>")
     check(AIClient.isToolsUnsupported(AIProviderError(status: 400, message: "registry.ollama.ai/library/gemma2:latest does not support tools")))

@@ -74,6 +74,34 @@ public actor AIChatPersistence {
         try writeIndex()
     }
 
+    /// Full-text search over saved chats (title + message content + tool
+    /// results), run on this actor so the UI never scans files on the main
+    /// thread. Returns up to `limit` ids in input order.
+    public func search(ids: [String], query: String, limit: Int = 80) -> [String] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty, limit > 0 else { return [] }
+        var out: [String] = []
+        for id in ids {
+            guard out.count < limit else { break }
+            guard let saved = loadSync(id) else { continue }
+            if saved.title.lowercased().contains(q) {
+                out.append(id); continue
+            }
+            if saved.messages.contains(where: { m in
+                m.content.lowercased().contains(q)
+                    || (m.toolResults?.contains(where: { $0.content.lowercased().contains(q) }) ?? false)
+            }) {
+                out.append(id)
+            }
+        }
+        return out
+    }
+
+    private func loadSync(_ id: String) -> AIChatSession? {
+        guard let url = fileURL(id), let data = try? Data(contentsOf: url) else { return nil }
+        return try? Self.decoder().decode(AIChatSession.self, from: data)
+    }
+
     // MARK: Private
 
     private func ensureLoaded() {

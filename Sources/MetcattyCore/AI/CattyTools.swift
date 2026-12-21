@@ -76,7 +76,20 @@ public enum CattyTools {
     /// P0 set, in a fixed order (stable request prefix for prompt caches).
     public static let p0: [AgentToolSpec] = [getEnvironment, terminalExecute, terminalReadContext, toolOutputRead]
 
-    public static func spec(named name: String) -> AgentToolSpec? { p0.first { $0.name == name } }
+    /// P1 set, in a fixed order (terminalStart … hostGet).
+    public static let p1: [AgentToolSpec] = [
+        terminalStart, terminalPoll, terminalStop,
+        sftpList, sftpStat, sftpHome, sftpReadFile, sftpWriteFile, sftpMkdir, sftpDelete, sftpRename, sftpChmod,
+        snippetsList, snippetsGet, snippetsRun,
+        portforwardRulesList, portforwardTunnelsList, portforwardStart, portforwardStop,
+        sessionReconnect, sessionClose,
+        workspaceGetInfo, workspaceGetSessionInfo,
+        vaultHostsList, hostGet,
+    ]
+
+    public static let all: [AgentToolSpec] = p0 + p1
+
+    public static func spec(named name: String) -> AgentToolSpec? { all.first { $0.name == name } }
 }
 
 /// Lenient argument access (models send numbers as strings and vice versa).
@@ -99,17 +112,35 @@ public struct ToolArguments: Sendable {
     public func string(_ key: String) -> String? {
         switch values[key] {
         case .string(let s): return s
-        case .number(let n): return n.rounded() == n ? String(Int(n)) : String(n)
+        case .number(let n): return n.rounded() == n ? String(Self.safeInt(n) ?? Int(n.rounded())) : String(n)
         case .bool(let b): return String(b)
         default: return nil
         }
     }
 
+    /// A string argument, or the compact JSON of a non-string value. Models
+    /// sometimes pass a JSON object where the schema says "string".
+    public func rawString(_ key: String) -> String? {
+        if let s = string(key) { return s }
+        guard let value = values[key], value != .null else { return nil }
+        return value.jsonString
+    }
+
     public func int(_ key: String) -> Int? {
         switch values[key] {
-        case .number(let n): return n.isFinite ? Int(n) : nil
-        case .string(let s): return Int(s.trimmingCharacters(in: .whitespaces)) ?? Double(s).flatMap { $0.isFinite ? Int($0) : nil }
+        case .number(let n): return Self.safeInt(n)
+        case .string(let s):
+            let trimmed = s.trimmingCharacters(in: .whitespaces)
+            if let i = Int(trimmed) { return i }
+            return Double(trimmed).flatMap { Self.safeInt($0) }
         default: return nil
         }
+    }
+
+    /// Clamps to Int's range before conversion (Swift traps on overflow).
+    private static func safeInt(_ value: Double) -> Int? {
+        guard value.isFinite else { return nil }
+        let clamped = min(max(value, -9.0e15), 9.0e15)
+        return Int(clamped)
     }
 }

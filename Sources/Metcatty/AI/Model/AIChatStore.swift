@@ -104,6 +104,42 @@ final class AIChatStore {
             .max { $0.lastMessageAt < $1.lastMessageAt }?.id
     }
 
+    /// Full-text search over the given history rows (title + message text, case-insensitive).
+    /// The scan runs off the main actor and stops as soon as the task is
+    /// cancelled (typing in the search field cancels the previous task).
+    func searchRows(_ rows: [AIChatIndexEntry], query: String) async -> [AIChatIndexEntry] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return rows }
+        // Snapshot in-memory message texts cheaply (copy-on-write strings) on
+        // the main actor; matching itself happens off the main thread.
+        var snapshot: [String: [String]] = [:]
+        for row in rows {
+            if let s = sessions[row.id] {
+                snapshot[row.id] = s.messages.map(\.text)
+            }
+        }
+        let rowsCopy = rows
+        let persistence = self.persistence
+        return await Self.searchChats(rows: rowsCopy, snapshot: snapshot, query: q, persistence: persistence)
+    }
+
+    private nonisolated static func searchChats(rows: [AIChatIndexEntry], snapshot: [String: [String]],
+                                                query q: String, persistence: AIChatPersistence) async -> [AIChatIndexEntry] {
+        var out: [AIChatIndexEntry] = []
+        for row in rows {
+            if Task.isCancelled || out.count >= 80 { break }
+            if row.title.lowercased().contains(q) { out.append(row); continue }
+            if let texts = snapshot[row.id] {
+                if texts.contains(where: { $0.lowercased().contains(q) }) { out.append(row) }
+                continue
+            }
+            if Task.isCancelled { break }
+            let ids = await persistence.search(ids: [row.id], query: q, limit: 1)
+            if !ids.isEmpty { out.append(row) }
+        }
+        return out
+    }
+
     // MARK: Saving (debounced, §6.2: 0.5–1 s)
 
     func markChanged(_ session: AIChatSessionState) {

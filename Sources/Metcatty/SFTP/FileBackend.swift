@@ -105,8 +105,11 @@ protocol FileBackend: AnyObject, Sendable {
     func home() async throws -> String
     func realPath(_ path: String) async throws -> String
     func list(_ path: String) async throws -> [FileEntry]
-    /// nil when the path does not exist.
+    /// nil when the path does not exist. Follows a final symlink.
     func stat(_ path: String) async throws -> FileEntry?
+    /// nil when the path does not exist. Does NOT follow a final symlink:
+    /// the returned entry describes the link itself (isSymlink == true).
+    func lstat(_ path: String) async throws -> FileEntry?
     func makeDirectory(_ path: String) async throws
     func createEmptyFile(_ path: String) async throws
     func rename(_ from: String, to: String) async throws
@@ -156,6 +159,21 @@ final class LocalFileBackend: FileBackend, @unchecked Sendable {
     func stat(_ path: String) async throws -> FileEntry? {
         guard FileManager.default.fileExists(atPath: path) else { return nil }
         return entry(at: URL(fileURLWithPath: path))
+    }
+
+    /// `attributesOfItem` uses lstat: a symlink is reported as a link, and
+    /// `isDirectory` is false for links (they are unlinked, never walked).
+    func lstat(_ path: String) async throws -> FileEntry? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        let type = attrs[.type] as? FileAttributeType
+        let isLink = type == .typeSymbolicLink
+        let isDir = type == .typeDirectory
+        let size = (attrs[.size] as? NSNumber)?.uint64Value
+        let modified = attrs[.modificationDate] as? Date
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.uint32Value
+        return FileEntry(name: FilePath.name(path), path: path, isDirectory: isDir && !isLink,
+                         isSymlink: isLink, size: size, modified: modified,
+                         permissions: perms, owner: attrs[.ownerAccountName] as? String)
     }
 
     func makeDirectory(_ path: String) async throws {
@@ -283,7 +301,20 @@ final class SFTPFileBackend: FileBackend, @unchecked Sendable {
     func stat(_ path: String) async throws -> FileEntry? {
         guard let attrs = try? await sftp.getAttributes(at: path) else { return nil }
         let type = attrs.permissions.map { $0 & 0o170000 }
-        return FileEntry(name: FilePath.name(path), path: path, isDirectory: type == 0o040000, isSymlink: false,
+        // A symlink that points at a directory must still be reported as a
+        // symlink (metadata only); delete uses lstat() to never follow it.
+        return FileEntry(name: FilePath.name(path), path: path, isDirectory: type == 0o040000, isSymlink: type == 0o120000,
+                         size: attrs.size, modified: attrs.accessModificationTime?.modificationTime,
+                         permissions: attrs.permissions.map { $0 & 0o7777 }, owner: nil)
+    }
+
+    /// LSTAT: attributes of the link itself. A symlink is never a directory.
+    func lstat(_ path: String) async throws -> FileEntry? {
+        guard let attrs = try? await sftp.getLinkAttributes(at: path) else { return nil }
+        let type = attrs.permissions.map { $0 & 0o170000 }
+        let isLink = type == 0o120000
+        return FileEntry(name: FilePath.name(path), path: path,
+                         isDirectory: !isLink && type == 0o040000, isSymlink: isLink,
                          size: attrs.size, modified: attrs.accessModificationTime?.modificationTime,
                          permissions: attrs.permissions.map { $0 & 0o7777 }, owner: nil)
     }
@@ -297,7 +328,14 @@ final class SFTPFileBackend: FileBackend, @unchecked Sendable {
 
     func rename(_ from: String, to: String) async throws { try await sftp.rename(at: from, to: to) }
 
+    /// Deletes a file or directory recursively. A symlink is ALWAYS unlinked
+    /// (never followed), even when it points at a directory.
     func remove(_ path: String, isDirectory: Bool) async throws {
+        let link = try await lstat(path)
+        if link?.isSymlink == true || !(link?.isDirectory ?? isDirectory) {
+            try await sftp.remove(at: path)
+            return
+        }
         if isDirectory {
             for child in try await list(path) {
                 try await remove(child.path, isDirectory: child.isDirectory && !child.isSymlink)

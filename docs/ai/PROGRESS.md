@@ -1,13 +1,64 @@
 # Catty Agent 移植：进度记录
 
-更新时间：2026-12-17 12:40
+更新时间：2026-12-17 15:30
 
 ## 目标
 
 Metcatty 现有 AI 功能（Catty Agent）存在异常，要按 Netcatty（`/Users/zzz/Desktop/mycode/Netcatty/Netcatty`）的内置 Catty Agent 重新实现。
 范围只包括内置 Catty Agent，以及它依赖的提供商配置、设置页和聊天面板。外部 Agent（Claude Code / Codex / Copilot CLI / Cursor / Codebuddy / Grok）、插件 AI 和外部 MCP 不在范围内。
 
-当前阶段：**阶段 0–4 已完成（12-17）**，下一步阶段 5（P1 能力）。
+当前阶段：**阶段 0–5 已完成（12-17）**，下一步阶段 6（P2 能力），以及 GUI 手动核对。
+
+## 阶段 5 完成情况（2026-12-17）
+
+| 项 | 做法 | 位置 |
+| --- | --- | --- |
+| 授权规则（Core） | `PermissionGrant`（兼容 Netcatty `sessionPattern` 解码）、136 项 `BashArity`、`ShellCommandSplitter`（引号/续行/注释/here-doc/算术/命令替换）、`patternMatches`（`*`、`/body/flags`、精确、通配尾部 ` .*` 可省略）、`isGranted`（所有可授权片段都要覆盖；含命令替换永不放行；host 作用域真正生效）、`patterns(forCommand:)`（高危前缀、`bash/sh/zsh -c`、包装剥离 `sudo/env/xargs/nohup/timeout/nice/time`、`NAME=value` 前置赋值，规则保留包装名）、`makeGrants`、`sanitize` | Core `AI/PermissionGrants.swift` |
+| 黑名单接入 | `CommandBlocklist.check` 加 `userRules`/`disabled`；hard-deny 层不可通过 disabled 关闭；用户规则支持 confirm/hardDeny 两层 | Core `AI/AISafety.swift` |
+| 审批超时 | `AIApprovalTimeouts` 空闲 300 s / 硬截止 900 s；`ApprovalBroker.wait` 可带 `timedOut` 与空闲超时；`touch` 重算空闲但不越过硬截止；超时只会得到 `timedOut`，不会自动批准；审批卡片悬停/按键调用 touch | Core `AI/ApprovalBroker.swift`；`AI/AIAgentTools.swift`；`AI/Messages/AIToolCallViews.swift` |
+| 设置持久化 | UserDefaults：`ai.permissionMode`、`ai.toolOutputMaxChars`、`ai.maxIterations`（默认 200）、`ai.commandTimeout`、`ai.responseIdleTimeout`、`ai.blocklist.userRules`、`ai.blocklist.disabledBuiltIns`、`ai.permissionGrants`、`ai.thinkingLevel`、`ai.quickMessages`；加载时清洗/钳制 | `AI/Model/AISettingsStore.swift` |
+| 模式判定与权限流 | `terminal_execute`：observer 直接拒 → 黑名单预检（hardDeny 不出卡片）→ confirm 命中强制审批 → 已有授权/自动模式免卡片 → 审批（超时/拒绝/始终允许）→ 执行前复检。`始终允许` 只对可授权命令显示（confirm 命中、高危前缀、命令替换、剥不开的包装不显示），支持“此主机/所有主机”两种作用域；授权写入 `permissionGrants` 并去重。新增 `evaluateTool` 统一门禁供 P1 写工具使用。system prompt 的 Permission Mode 使用全局模式。命令超时/响应空闲超时/步数上限/输出上限接入运行时 | `AI/AIAgentTools.swift`；`AI/Runtime/AIAgentRuntime.swift`；`AI/Model/AIChatState.swift` |
+| 权限 UI | 输入框底栏权限芯片（改全局模式）、思考深度芯片（按当前模型给出档位）；审批卡片新增 Always 菜单（此主机/所有主机，confirm 红卡隐藏且 ⌘↩ 不生效、必须点击并二次确认）；设置页加“安全”子页（权限模式、上限、内置 confirm 规则开关、自定义规则增删、许可记忆表增删）、“聊天”子页加快捷消息编辑；新增文案补入 zh-Hans | `AI/Composer/AIComposer.swift`；`AI/Messages/AIToolCallViews.swift`；`App/Settings/AISettingsTab.swift`；`Resources/Localization/zh-Hans.lproj/Localizable.strings` |
+| 上下文压缩 | Core：token 估算（openai/anthropic/google/其他四类）、阈值/prewarm 公式、窗口解析顺序、`safeSplitIndex`、压缩格式/提示词原文、`compactedPrefixMessages`、超长输入（25 000 → 头 12 000 + 尾 4 000）、413 紧急压缩（tool 4 000 / 非 user 8 000）。会话层：`AIContextCompactionRecord`（`contextCompaction`，按消息 id 替换 wire 历史，界面保留原文）。运行时：`/compact` 手动摘要并持久化；超预算时请求内自动摘要（同一轮缓存前缀摘要，不写回）；超长用户输入转存 `ToolOutputStore`；413 紧急压缩后重试一次；用量环估算随消息更新 | Core `AI/AIContextBudget.swift`、`AI/AIChatModels.swift`；`AI/Runtime/AIAgentRuntime.swift` |
+| P1 工具 25 个 | Core 规格照抄 Netcatty `cattyToolSpecs.json`（名称/描述/schema/policy）：后台作业 3、SFTP 9、片段 3、端口转发 4、会话 2、工作区 2、Vault 只读 2；`AIClient.defaultTools` 改为全部 29 个。处理器：后台作业 `PTYBackgroundJob`（可见终端 marker 包装、256 KiB 滑窗、offset 增量轮询、^C 停止/30 s 强制结束、10 分钟保留、单会话仅一个作业）；SFTP 通过终端 SSH 连接打开 SFTP（本地会话用 LocalFileBackend），读文件超限转存句柄；片段变量 `{{name}}` 替换后走同一 PTY 执行器；端口转发 start 等待 active/error（15 s）；`session_reconnect`/`session_close`；workspace 信息；Vault 主机仅元数据。全部写工具走 `evaluateTool`（observer/黑名单/授权/审批/超时） | Core `AI/CattyToolsP1.swift`、`AI/CattyTools.swift`、`AIClient.swift`；`AI/Tools/P1ToolHandlers.swift` |
+| P1 界面 |  `/compact`、`/stop`、`/rename <标题>` 斜杠命令 + 快捷消息弹层（↑↓/Enter/Esc、无匹配时拦截 Enter、快捷消息插入不发送、编辑/保存）；会话导出 Markdown/JSON/纯文本（NSSavePanel，文件名 `metcatty-<slug>-<日期>`，围栏按内容反引号长度自适应）；撤销上一轮（删除最后一轮并把用户输入放回草稿，提示副作用不回滚）；上下文用量环（≥50% 琥珀 ≥80% 红，tooltip 与无障碍文字值）；历史抽屉搜索（标题+正文、200 ms 防抖、后台读取）；用量行/迭代上限“继续”沿用阶段 4 并接上可配置上限 | Core `AI/AIQuickMessages.swift`、`AI/AIConversationExport.swift`；`AI/Composer/AIComposer.swift`、`AI/Composer/ComposerTextView.swift`、`AI/Panel/AIPanelViews.swift`、`AI/Model/AIChatStore.swift` |
+
+验证（2026-12-17）：
+- `swift build`、`swift build -c release`、`scripts/bundle.sh` 通过；本项目 AI 新代码无新增告警。
+- `swift run core-checks` 全部通过：新增权限 9 组、上下文 9 组、阶段 5 4 组（快捷消息/斜杠、导出、压缩回放、用户规则/关闭内置规则）与审批超时异步检查；原有断言更新为 29 个工具。
+- `scripts/ai-e2e.sh`（含 `--pty` 与 13 个 e2e 场景）全部通过；`scripts/ai-chat-selftest.sh`（31 项）全部通过；`METCATTY_AI_SELFTEST` 本地执行层 21 项全部通过（SSH 部分按约定未跑）。
+- zh-Hans `Localizable.strings` 通过 `plutil -lint`。
+
+### 阶段 5 审查修复（2026-12-17）
+
+| 问题 | 修复 |
+| --- | --- |
+| 始终允许可被 `then`/`do`/`{`/`command`/`exec` 等绕过 | `unwrapCommand` 先剥离 shell 关键字/分组，关键字开头的片段、启动器（`command`/`exec`/`find`/`watch`/`ssh`/解释器等）和 shell 命令一律不给规则；`isGranted` 也拒绝关键字开头的片段，旧 `if *`/`command *` 规则失效；`canAlwaysAllow`/`makeGrants` 透传 `disabled`/`userRules` |
+| 审批卡片没有 Always 菜单和 touch | `AIApprovalCard` 增加 `始终允许…` 菜单（此主机/所有主机，仅 `canAlwaysAllow`），悬停/点击/按键调用 `touchApproval` 重置空闲计时；confirm 红卡隐藏菜单且 ⌘↩ 不再弹确认框，必须点击“批准一次”再确认 |
+| 非命令工具审批卡片看不到内容 | `AIToolRunInfo.summary` + 卡片“Action”区：SFTP 读写/删改/权限显示路径、字节数、内容预览；端口转发显示规则与端口；重连/关闭显示会话 |
+| 设置未接入 | `maxIterations` → 引擎 `maxSteps`；`responseIdleTimeout` → 请求 `AITimeouts.idle`；`thinkingEffort` → `effectiveReasoningEffort(chip:)` |
+| 413 紧急压缩截断 system prompt | `emergencyCompress` 跳过 `.system` |
+| `/compact`、`/stop` 回车不执行、输入丢失 | 斜杠命令先于选单/运行判断解析；`/stop` 随时可执行；`/compact` 仅在运行中或无提供商时保留草稿不发送 |
+| 后台作业 baseOffset 累加 | `refreshClean` 直接赋值 `baseOffset = drop`（不足上限时归零） |
+| 自动压缩缓存难命中 | 只压缩本轮开始前的稳定前缀（`turnBaseMessageCount`），缓存覆盖条数与哈希校验，跨步/跨轮复用 |
+| 超长用户输入重复转存 | `ToolOutputStore.storeIfAbsent` 同内容复用句柄 |
+| `/compact` 无法停止/写回已删聊天 | `/compact` 改为 `run.compactTask`，`stop`/删除取消；取消或会话已移除时不再写入 |
+| 本地会话 SFTP 可无审批读本机文件 | 本地会话的 `sftp_list`/`stat`/`read_file` 以及写工具一律强制审批（不可“始终允许”） |
+| 授权规则不一致 | 本地会话无 hostId 时“此主机”不落盘；串口“跳过关机规则”在判断与保存中一致；`canAlwaysAllow` 受用户规则/关闭内置规则约束 |
+| 低优先级 | `sftp_chmod` 接受 `"0"`；`snippets_run` 尊重 `noAutoRun`（仅键入不回车）；`terminal_start` 审批后复检会话占用；导出失败弹窗；缓存提示改为 30 分钟；`vault_hosts_list`/`host_get` 的备注经 `SecretRedactor`；设置页命令类能力强制要求命令模式 |
+| 告警 | `AIComposer.swift:415` 弃用插值改为三个固定本地化键 |
+
+验证：`swift build` 无项目告警、`swift run core-checks`、`scripts/ai-chat-selftest.sh`（31 项）全部通过。
+
+未做 / 已知差距：
+- **GUI 手动核对未做**：审批卡片 Always 菜单、confirm 红卡 ⌘↩ 无效、权限芯片、安全设置页、快捷消息弹层、导出保存面板、撤销上一轮、用量环、历史搜索、背景作业卡片。这是阶段 5 退出条件里唯一没完成的部分。
+- 工作区作用域：已加 `workspace_get_info` / `workspace_get_session_info`，但聊天面板作用域仍是“当前终端标签页”；`AIScopeType.workspace` 与面板的 workspace 切换未做。`/chats`、`/rebind` 等斜杠命令也仍未做（P2）。
+- 权限：主机级 `Host.aiMode` 覆盖（P2）未做；授权规则导入导出未做（安全附录列为 P2）；scheme 与 Netcatty 规则文件互通未做。
+- P1 工具：Netcatty 标注“返回字段未确认”的工具（SFTP/片段/端口转发/Vault）采用了合理字段名，与 Netcatty 实际返回可能不完全一致；`snippets_run` 的 `wait` 参数对文本片段无意义（忽略），Metcatty 无脚本 DSL；`terminal_poll` 的流式监控命令限流（watch/tail -f 令牌桶）未做；后台作业仅内存保存，应用退出即丢。
+- 上下文：自动压缩结果只用于当前轮请求（与 Netcatty 一致），不写回会话；只有 `/compact` 持久化。两阶段预热、过期结果裁剪、步骤预算守卫、归档 handle、SessionStateStore 重注入属 P2 未做。413 重试按一次紧急压缩实现，未做“有工具进展时新建 assistant / 写操作回放保护”。
+- 思考深度芯片的档位是本地启发式（claude/gemini/o 系列/gpt-5/deepseek-v4 等），未移植 Netcatty `cattyReasoning.ts` 完整表；`off` 档未提供。
+- 历史搜索未做拼音匹配与索引缓存上限；导出未处理 `netcatty-file` 回复卡片（P2）。
+- 未做：提示条（面板命令输出/P2）、跳转导航、附件、代码块高亮、终端选区快捷入口、工作区作用域、设置页“网络搜索”、工具访问/隐私（P2）。
 
 ## 阶段 4 完成情况（2026-12-17）
 
@@ -152,7 +203,9 @@ Metcatty 现有 AI 功能（Catty Agent）存在异常，要按 Netcatty（`/Use
 
 ## 下次继续
 
-阶段 0–4 已完成。先做阶段 4 遗留的 GUI 手动核对（见上面“未做”第一条）。然后是阶段 5（主文档第 10 章）：权限模式与芯片、黑名单 confirm 层设置页、“始终允许”与许可记忆表、审批超时；上下文压缩 P1、`/compact`、413 重试；P1 工具；思考块芯片、斜杠命令、导出、快捷消息、撤销上一轮、用量环、工作区作用域。回归：`scripts/ai-e2e.sh`（core-checks）、`scripts/ai-chat-selftest.sh`（聊天运行时）、`METCATTY_AI_SELFTEST`（执行层；SSH 部分需临时 sshd，须先征得用户同意）。
+阶段 0–5 已完成。先做阶段 5 的 GUI 手动核对（见上面“未做”第一条），再进入阶段 6（P2 能力）：P2 工具 25 个（Vault 增删改/分组/备注/身份、片段增删改、端口转发规则增删改、sftp_download/upload、url_fetch/web_search、附件、session_recover）、主机级 `Host.aiMode`、可逆假名隐私模式、网络搜索与 `url_fetch`、附件、上下文管理 P2、全局作用域、跳转导航与代码高亮；以及阶段 5 差距里的工作区作用域、`/chats`、`/rebind`、授权规则导入导出、`normalize`/`disabled` 等。回归：`scripts/ai-e2e.sh`（core-checks）、`scripts/ai-chat-selftest.sh`（聊天运行时）、`METCATTY_AI_SELFTEST`（执行层；SSH 部分需临时 sshd，须先征得用户同意）。
+
+阶段 6 实施计划已出（2026-12-21）：`docs/ai/stage6-plan.md`（批次、文件归属、验收、待决定事项），调研草稿 `docs/ai/stage6/part-tools.md`、`docs/ai/stage6/part-platform.md`；开工前先处理计划第 6 节的待决定事项。
 
 ## 注意事项（规格阶段）
 

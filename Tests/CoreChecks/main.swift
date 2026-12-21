@@ -939,9 +939,13 @@ await MainActor.run {
     runAIExecChecks()
     runMarkdownChecks()
     runAIChatChecks()
+    runAIPermissionChecks()
+    runAIContextChecks()
+    runAIStage5Checks()
 }
 await runAIAsyncChecks()
 await runAIChatAsyncChecks()
+await aiApprovalTimeoutChecks()
 // Interactive zsh / bash on a pseudo-terminal (stage 3 execution protocol).
 if CommandLine.arguments.contains("--pty") {
     runAIPTYChecks()

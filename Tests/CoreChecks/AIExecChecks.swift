@@ -384,7 +384,8 @@ func aiSystemPromptAndTools() {
 
     // Tool catalogue.
     check(CattyTools.p0.map(\.name) == ["get_environment", "terminal_execute", "terminal_read_context", "tool_output_read"])
-    check(AIClient.defaultTools.map(\.name) == CattyTools.p0.map(\.name))
+    check(AIClient.defaultTools.map(\.name) == CattyTools.all.map(\.name))
+    check(CattyTools.p1.count == 25)
     check(CattyTools.terminalExecute.policy.write && !CattyTools.terminalExecute.policy.bypassesApproval)
     check(!CattyTools.getEnvironment.policy.write && CattyTools.getEnvironment.policy.bypassesChatCancel)
     check(CattyTools.getEnvironment.inputSchema.jsonString == #"{"additionalProperties":false,"properties":{},"type":"object"}"#)

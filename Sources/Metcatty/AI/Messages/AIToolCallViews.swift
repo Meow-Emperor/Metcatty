@@ -183,6 +183,11 @@ struct AIApprovalCard: View {
 
     private var dangerous: Bool { call.warning != nil }
     private var command: String { call.command ?? call.displayCommand ?? "" }
+    private var summary: String? {
+        guard command.isEmpty, let s = call.summary, !s.isEmpty else { return nil }
+        return s
+    }
+    private var hasCommand: Bool { !command.isEmpty }
     private var isLong: Bool { command.count > 180 || command.contains("\n") }
     private var activeTargetDiffers: Bool {
         guard let active = app.activeSession, let target = call.target else { return false }
@@ -195,7 +200,7 @@ struct AIApprovalCard: View {
             HStack(spacing: 6) {
                 Image(systemName: dangerous ? "exclamationmark.octagon.fill" : "exclamationmark.shield.fill")
                     .foregroundStyle(dangerous ? .red : .yellow)
-                Text("Run command?").font(.callout.bold())
+                Text(hasCommand ? "Run command?" : "Allow this action?").font(.callout.bold())
                 Spacer()
                 Text("Awaiting approval").font(.caption2).foregroundStyle(.orange)
             }
@@ -208,27 +213,41 @@ struct AIApprovalCard: View {
                 .foregroundStyle(activeTargetDiffers ? Color.orange : Color.primary)
                 .help(activeTargetDiffers ? Text("Not the terminal you are looking at") : Text(verbatim: target))
             }
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("Command").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    if isLong {
-                        Button(commandExpanded ? "Collapse" : "Expand") { commandExpanded.toggle() }
+            if hasCommand {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Command").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        if isLong {
+                            Button(commandExpanded ? "Collapse" : "Expand") { commandExpanded.toggle() }
+                                .buttonStyle(.borderless).font(.caption)
+                        }
+                        Button(copied ? "Copied" : "Copy Command") { copy() }
                             .buttonStyle(.borderless).font(.caption)
                     }
-                    Button(copied ? "Copied" : "Copy Command") { copy() }
-                        .buttonStyle(.borderless).font(.caption)
+                    ScrollView {
+                        Text(verbatim: command)
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: commandExpanded ? 384 : 144)
+                    .fixedSize(horizontal: false, vertical: !isLong)
+                    .padding(6)
+                    .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
                 }
-                ScrollView {
-                    Text(verbatim: command)
-                        .font(.callout.monospaced())
+            } else if let summary {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Action").font(.caption).foregroundStyle(.secondary)
+                    Text(verbatim: summary)
+                        .font(.callout)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxHeight: commandExpanded ? 384 : 144)
-                .fixedSize(horizontal: false, vertical: !isLong)
                 .padding(6)
                 .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                Text(verbatim: call.name).font(.caption.monospaced()).foregroundStyle(.secondary)
             }
             if let warning = call.warning {
                 Label("High-risk command: \(warning). Check it carefully before running.",
@@ -238,14 +257,30 @@ struct AIApprovalCard: View {
             HStack {
                 Button("Reject", role: .destructive) { decide(.reject) }
                 Spacer()
-                Button("Type into Terminal") { decide(.typeIntoTerminal) }
-                    .help("Type the command into the terminal without pressing Return")
+                if hasCommand, app.ai.supportsTypeIntoTerminal(call) {
+                    Button("Type into Terminal") { decide(.typeIntoTerminal) }
+                        .help("Type the command into the terminal without pressing Return")
+                }
+                if call.canAlwaysAllow {
+                    Menu {
+                        if call.hasApprovalHost {
+                            Button("Always allow on this host") { decide(.always(hostOnly: true)) }
+                        }
+                        Button("Always allow on all hosts") { decide(.always(hostOnly: false)) }
+                    } label: {
+                        Text("Always…")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("Remember this permission in Settings → Security → Permission memory")
+                }
                 Button("Approve Once") { approveOnce() }
             }
             .controlSize(.small)
             .disabled(responded)
             if focused {
-                Text("⌘↩ approve once · Esc reject").font(.caption2).foregroundStyle(.secondary)
+                Text(hasCommand && !dangerous ? "⌘↩ approve once · Esc reject" : "Click Approve Once · Esc reject")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
         }
         .padding(10)
@@ -258,10 +293,19 @@ struct AIApprovalCard: View {
         .focusable()
         .focused($focused)
         .focusEffectDisabled()
+        // The user is reading / interacting with the card: restart its idle clock.
+        .onHover { inside in if inside { touch() } }
+        .onTapGesture { touch() }
         // ⌘↩ approves once; plain Return is swallowed so it can never approve (D-09).
+        // A confirm-tier (red) card ignores ⌘↩ and needs a click plus confirmation.
         .onKeyPress(keys: [.return], phases: .down) { press in
-            if press.modifiers.contains(.command) { approveOnce() }
+            touch()
+            if press.modifiers.contains(.command), !dangerous { approveOnce() }
             return .handled
+        }
+        .onKeyPress { _ in
+            touch()
+            return .ignored
         }
         .onKeyPress(.escape) {
             decide(.reject)
@@ -274,7 +318,7 @@ struct AIApprovalCard: View {
             Text(verbatim: command)
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("Waiting for approval: \(command)"))
+        .accessibilityLabel(Text("Waiting for approval: \(hasCommand ? command : (summary ?? call.name))"))
         .accessibilityAction(named: Text("Approve Once")) { approveOnce() }
         .accessibilityAction(named: Text("Reject")) { decide(.reject) }
     }
@@ -282,6 +326,11 @@ struct AIApprovalCard: View {
     private func approveOnce() {
         guard !responded else { return }
         if dangerous { confirmDangerous = true } else { decide(.run) }
+    }
+
+    private func touch() {
+        guard !responded, call.approvalId != nil else { return }
+        app.ai.touchApproval(call, in: session)
     }
 
     private func decide(_ approval: AIAgentRuntime.Approval) {

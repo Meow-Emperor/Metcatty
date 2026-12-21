@@ -87,9 +87,9 @@ public enum CommandBlocklist {
                   summary: "fork bomb"),
         BlockRule(id: "B2.mkfs", pattern: #"\bmkfs(\.\w+)?\b"#, tier: .hardDeny,
                   summary: "formats a file system"),
-        BlockRule(id: "B3.dd-device", pattern: #"\bdd\b[^\n;&|]*\bof=/dev/"# + blockDevices, tier: .hardDeny,
+        BlockRule(id: "B3.dd-device", pattern: #"\bdd\b[^\n;&|]*\bof=/dev/+"# + blockDevices, tier: .hardDeny,
                   summary: "dd writes to a block device"),
-        BlockRule(id: "B4.redirect-device", pattern: #">\s*/dev/"# + blockDevices, tier: .hardDeny,
+        BlockRule(id: "B4.redirect-device", pattern: #">\|?\s*/dev/+"# + blockDevices, tier: .hardDeny,
                   summary: "redirects output onto a block device"),
         BlockRule(id: "B5.rm-root", pattern: rmRecursiveForce, tier: .hardDeny,
                   summary: "recursively deletes the root or home directory"),
@@ -130,15 +130,25 @@ public enum CommandBlocklist {
     /// Returns the first matching rule (hard-deny rules first), or nil.
     /// - `includeConfirm`: false checks only the hard-deny tier.
     /// - `skipShellRules`: serial / network devices (Cisco `shutdown` closes a port).
+    /// - `disabled`: ids of built-in confirm rules switched off in settings.
+    /// - `userRules`: rules added by the user (any tier).
     public static func check(_ command: String, includeConfirm: Bool = true, skipShellRules: Bool = false,
-                             disabled: Set<String> = []) -> BlockRule? {
+                             disabled: Set<String> = [], userRules: [BlockRule] = []) -> BlockRule? {
         if command.utf8.count > maxCheckedBytes { return includeConfirm ? tooLongRule : nil }
-        let candidates = [command] + segments(of: command)
-        for rule in hardDeny where !disabled.contains(rule.id) {
+        let normalized = normalizedForMatching(command)
+        var candidates = [command] + segments(of: command)
+        if normalized != command {
+            candidates.append(normalized)
+            candidates.append(contentsOf: segments(of: normalized))
+        }
+        for rule in hardDeny {
             if rule.id == "B5.rm-root" {
-                if deletesRootOrHome(command) { return rule }
+                if deletesRootOrHome(command) || deletesRootOrHome(normalized) { return rule }
                 continue
             }
+            if candidates.contains(where: { matches(rule.pattern, $0) }) { return rule }
+        }
+        for rule in userRules where rule.tier == .hardDeny {
             if candidates.contains(where: { matches(rule.pattern, $0) }) { return rule }
         }
         guard includeConfirm else { return nil }
@@ -146,12 +156,114 @@ public enum CommandBlocklist {
             if skipShellRules && rule.id == "C2.power" { continue }
             if candidates.contains(where: { matches(rule.pattern, $0) }) { return rule }
         }
+        for rule in userRules where rule.tier == .confirm && !disabled.contains(rule.id) {
+            if candidates.contains(where: { matches(rule.pattern, $0) }) { return rule }
+        }
         return nil
+    }
+
+    /// Shell-dequoted form used for blocklist matching: quotes are removed and
+    /// backslash / ANSI-C escapes are decoded, so `"rm" -rf ~`, `r''m` and
+    /// `dd of="/dev/sda"` match the same rules as their plain forms.
+    public static func normalizedForMatching(_ command: String) -> String {
+        let chars = Array(command)
+        var out = ""
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+            let next: Character? = i + 1 < chars.count ? chars[i + 1] : nil
+            if ch == "'" {
+                i += 1
+                while i < chars.count, chars[i] != "'" {
+                    out.append(chars[i])
+                    i += 1
+                }
+                if i < chars.count { i += 1 }
+                continue
+            }
+            if ch == "\"" {
+                i += 1
+                while i < chars.count, chars[i] != "\"" {
+                    if chars[i] == "\\", let n = i + 1 < chars.count ? chars[i + 1] : nil {
+                        if n == "\n" { i += 2; continue }
+                        if n == "\"" || n == "\\" || n == "$" || n == "`" {
+                            out.append(n)
+                            i += 2
+                            continue
+                        }
+                    }
+                    out.append(chars[i])
+                    i += 1
+                }
+                if i < chars.count { i += 1 }
+                continue
+            }
+            if ch == "$", next == "'" {
+                i += 2
+                while i < chars.count, chars[i] != "'" {
+                    if chars[i] == "\\", i + 1 < chars.count {
+                        let decoded = decodeAnsiCEscape(Array(chars), i)
+                        out += decoded.text
+                        i = decoded.nextIndex
+                        continue
+                    }
+                    out.append(chars[i])
+                    i += 1
+                }
+                if i < chars.count { i += 1 }
+                continue
+            }
+            if ch == "\\", let n = next {
+                if n == "\n" { i += 2; continue }
+                out.append(n)
+                i += 2
+                continue
+            }
+            out.append(ch)
+            i += 1
+        }
+        return out
+    }
+
+    private static func decodeAnsiCEscape(_ chars: [Character], _ backslashIndex: Int) -> (text: String, nextIndex: Int) {
+        let escapeIndex = backslashIndex + 1
+        guard escapeIndex < chars.count else { return ("\\", backslashIndex + 1) }
+        let ch = chars[escapeIndex]
+        let simple: [Character: String] = [
+            "a": "\u{07}", "b": "\u{08}", "e": "\u{1B}", "E": "\u{1B}", "f": "\u{0C}",
+            "n": "\n", "r": "\r", "t": "\t", "v": "\u{0B}", "\\": "\\",
+            "'": "'", "\"": "\"", "?": "?",
+        ]
+        if let text = simple[ch] { return (text, escapeIndex + 1) }
+        func codePoint(_ value: Int) -> String {
+            guard value >= 0, value <= 0x10FFFF, let scalar = UnicodeScalar(UInt32(value)) else { return "" }
+            return String(Character(scalar))
+        }
+        if ch == "x" || ch == "u" || ch == "U" {
+            let maxDigits = ch == "x" ? 2 : (ch == "u" ? 4 : 8)
+            let radix = ch == "x" ? 16 : 16
+            var end = escapeIndex + 1
+            while end < chars.count, end < escapeIndex + 1 + maxDigits, chars[end].isHexDigit { end += 1 }
+            if end > escapeIndex + 1, let value = Int(String(chars[(escapeIndex + 1)..<end]), radix: radix) {
+                return (codePoint(value), end)
+            }
+            return ("\\" + String(ch), escapeIndex + 1)
+        }
+        if ch >= "0" && ch <= "7" {
+            var end = escapeIndex
+            while end < chars.count, end < escapeIndex + 3, chars[end] >= "0" && chars[end] <= "7" { end += 1 }
+            if let value = Int(String(chars[escapeIndex..<end]), radix: 8) {
+                return (codePoint(value), end)
+            }
+        }
+        return ("\\" + String(ch), escapeIndex + 1)
     }
 
     // MARK: B5
 
-    private static let rootOrHomeTargets: Set<String> = ["/", "/*", "~", "~/", "~/*", "$HOME", "$HOME/", "$HOME/*", "${HOME}", "${HOME}/"]
+    private static let rootOrHomeTargets: Set<String> = [
+        "/", "/*", "~", "~/", "~/*", "$HOME", "$HOME/", "$HOME/*", "${HOME}", "${HOME}/", "${HOME}/*",
+    ]
 
     /// rm with recursive + force whose arguments include `/`, `~` or `$HOME`
     /// (also inside quoted `bash -c "…"` payloads).
@@ -176,8 +288,8 @@ public enum CommandBlocklist {
 
     // MARK: Splitting
 
-    /// Splits on `;`, `&&`, `||`, `|`, `&` and newlines outside quotes.
-    /// Not a shell parser — good enough to anchor rules at command starts.
+    /// Splits on `;`, `|`, `&` and newlines outside quotes. `|&` and `>|`
+    /// are operators but never command separators.
     public static func segments(of command: String) -> [String] {
         var out: [String] = []
         var current = ""
@@ -243,12 +355,76 @@ public enum CommandBlocklist {
         return regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
     }
 
-    /// Validates a user rule: compiles, is not blank and does not match "".
+    /// Validates a user rule: compiles, is not blank, does not match "" and
+    /// has no nested/inner quantifiers that can cause catastrophic backtracking.
     public static func isUsablePattern(_ pattern: String) -> Bool {
         let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 512,
+              !isPotentiallyCatastrophic(trimmed),
               let regex = try? NSRegularExpression(pattern: trimmed, options: [.caseInsensitive]) else { return false }
         return regex.firstMatch(in: "", range: NSRange(location: 0, length: 0)) == nil
+    }
+
+    /// Conservative static check for catastrophic backtracking: a group whose
+    /// body contains a quantifier (`+ * {m,n}`) that is itself quantified, or
+    /// an alternation group that is quantified (`(a|aa)+`). Works across
+    /// nested groups, unlike a single-pass regex.
+    public static func isPotentiallyCatastrophic(_ pattern: String) -> Bool {
+        let chars = Array(pattern)
+        struct Frame {
+            var hasQuantifier = false
+            var hasAlternation = false
+        }
+        var stack: [Frame] = []
+        var escaped = false
+        var inClass = false
+        var i = 0
+
+        func quantified(at index: Int) -> Bool {
+            guard index < chars.count else { return false }
+            let c = chars[index]
+            if c == "*" || c == "+" { return true }
+            if c == "{" {
+                // `{m}`, `{m,}`, `{m,n}` is a quantifier; `{name}` is not.
+                var j = index + 1
+                var digits = 0
+                while j < chars.count, chars[j].isNumber { j += 1; digits += 1 }
+                guard digits > 0 else { return false }
+                if j < chars.count, chars[j] == "," {
+                    j += 1
+                    while j < chars.count, chars[j].isNumber { j += 1 }
+                }
+                return j < chars.count && chars[j] == "}"
+            }
+            return false
+        }
+
+        while i < chars.count {
+            let c = chars[i]
+            if escaped { escaped = false; i += 1; continue }
+            if c == "\\" { escaped = true; i += 1; continue }
+            if inClass {
+                if c == "]" { inClass = false }
+                i += 1
+                continue
+            }
+            if c == "[" { inClass = true; i += 1; continue }
+            if c == "(" {
+                stack.append(Frame())
+            } else if c == "|" {
+                if !stack.isEmpty { stack[stack.count - 1].hasAlternation = true }
+            } else if c == ")" {
+                let frame = stack.popLast() ?? Frame()
+                if quantified(at: i + 1) {
+                    if frame.hasQuantifier || frame.hasAlternation { return true }
+                    if !stack.isEmpty { stack[stack.count - 1].hasQuantifier = true }
+                }
+            } else if c == "*" || c == "+" || (c == "{" && quantified(at: i)) {
+                if !stack.isEmpty { stack[stack.count - 1].hasQuantifier = true }
+            }
+            i += 1
+        }
+        return false
     }
 }
 
@@ -265,4 +441,11 @@ final class RegexCache: @unchecked Sendable {
         compiled[key] = r
         return r
     }
+}
+
+/// Approval timeout constants (docs/ai/spec-appendix-safety.md §2.1, §6.8):
+/// idle 5 minutes; hard deadline 15 minutes. Timeouts never auto-approve.
+public enum AIApprovalTimeouts {
+    public static var idle: TimeInterval = 300
+    public static var hard: TimeInterval = 900
 }

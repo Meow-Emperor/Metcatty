@@ -18,6 +18,9 @@ struct ComposerTextView: NSViewRepresentable {
     var onSubmit: () -> Void
     /// Esc (no popover in P0): stop the running turn.
     var onEscape: () -> Void = {}
+    /// Up / Down while a picker is open. Return true when the key was consumed.
+    var onMoveUp: () -> Bool = { false }
+    var onMoveDown: () -> Bool = { false }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -109,6 +112,13 @@ struct ComposerTextView: NSViewRepresentable {
                 if textView.hasMarkedText() { return false }
                 parent.onEscape()
                 return true
+            case #selector(NSResponder.moveUp(_:)):
+                // IME composition: up/down belong to the candidate window.
+                if textView.hasMarkedText() { return false }
+                return parent.onMoveUp()
+            case #selector(NSResponder.moveDown(_:)):
+                if textView.hasMarkedText() { return false }
+                return parent.onMoveDown()
             default:
                 return false
             }

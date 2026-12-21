@@ -33,7 +33,7 @@ extension AIAgentRuntime {
         (session as? SSHSession)?.host.displayName ?? session.title
     }
 
-    private func host(of session: TerminalSession) -> Host? {
+    func host(of session: TerminalSession) -> Host? {
         if let ssh = session as? SSHSession { return ssh.host }
         return session.hostId.flatMap { appModel.vault.host(id: $0) }
     }
@@ -66,7 +66,7 @@ extension AIAgentRuntime {
             scopeType: .terminal,
             scopeLabel: tab(for: chat)?.title,
             hosts: scopeSessions(chat).map(promptHost),
-            permissionMode: .confirm
+            permissionMode: settings.permissionMode
         ))
     }
 
@@ -82,14 +82,16 @@ extension AIAgentRuntime {
         case CattyTools.terminalReadContext.name: result = readContext(args, ctx)
         case CattyTools.toolOutputRead.name: result = readStoredOutput(args, ctx)
         case CattyTools.terminalExecute.name: result = await terminalExecute(args, call: call, ctx)
-        default: result = Self.error("Unknown tool \"\(call.function.name)\".")
+        default:
+            if let p1 = await handleP1(call, args: args, ctx: ctx) { return p1.jsonString }
+            result = Self.error("Unknown tool \"\(call.function.name)\".")
         }
         return result.jsonString
     }
 
     static func error(_ message: String) -> JSONValue { .object(["error": .string(message)]) }
 
-    private func fit(_ value: JSONValue, _ spec: AgentToolSpec, _ ctx: AIToolContext, compress: Bool = false) -> JSONValue {
+    func fit(_ value: JSONValue, _ spec: AgentToolSpec, _ ctx: AIToolContext, compress: Bool = false) -> JSONValue {
         ToolResultFitter.fit(value, capabilityId: spec.capabilityId, maxStringChars: toolOutputMaxChars,
                              compress: compress, store: outputStore, chatSessionId: ctx.chatId)
     }
@@ -135,7 +137,8 @@ extension AIAgentRuntime {
         return fit(.object([
             "environment": .string("metcatty-terminal"), "description": .string(description),
             "hosts": .array(hosts), "hostCount": .number(Double(hosts.count)),
-            "activePortForwardTunnels": .array([]), "tools": tools,
+            "activePortForwardTunnels": .array(activePortForwardTunnelJSON(hostIds: Set(sessions.compactMap { self.hostId(of: $0) }))),
+            "tools": tools,
         ]), CattyTools.getEnvironment, ctx)
     }
 
@@ -186,13 +189,14 @@ extension AIAgentRuntime {
     // MARK: terminal_execute
 
     func terminalExecute(_ args: ToolArguments, call: AIToolCall, _ ctx: AIToolContext) async -> JSONValue {
-        guard let sessionId = args.string("sessionId")?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionId.isEmpty,
-              let command = args.string("command"), !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let requestedId = args.rawString("sessionId")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let command = args.rawString("command") ?? ""
+        guard !requestedId.isEmpty, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return Self.error("Missing sessionId or command")
         }
-        guard let session = session(withId: sessionId, in: ctx.session) else {
+        guard let session = session(withId: requestedId, in: ctx.session) else {
             let available = scopeSessions(ctx.session).map(\.id.uuidString).joined(separator: ", ")
-            return Self.error("Session \"\(sessionId)\" is not in the current scope. Available sessions: \(available)")
+            return Self.error("Session \"\(requestedId)\" is not in the current scope. Available sessions: \(available)")
         }
         let engine = ctx.run.engine
         let turn = ctx.turn
@@ -205,41 +209,79 @@ extension AIAgentRuntime {
         card.target = targetName(session)
         card.command = command   // frozen: what the user reviews is what runs
         let serial = isSerial(session)
+        let hostIdForSession = (session as? SSHSession)?.host.id ?? session.hostId
+        let spec = CattyTools.terminalExecute
+        let mode = settings.permissionMode
+
+        // Observer: no write operations at all, before any card (spec §8.2).
+        if mode == .observer {
+            card.status = .blocked
+            card.detail = String(localized: "Observer mode blocks write operations.")
+            return Self.error("Observer mode blocks write operations.")
+        }
 
         // Blocklist BEFORE the card (spec §8.2): hard-deny never gets an approval card.
-        let hit = CommandBlocklist.check(command, skipShellRules: serial)
+        let hit = CommandBlocklist.check(command, skipShellRules: serial,
+                                         disabled: settings.disabledBlockBuiltIns, userRules: settings.userBlockRules)
         if let hit, hit.tier == .hardDeny {
             card.status = .blocked
             card.detail = hit.summary
             return Self.blocked(hit)
         }
-        card.warning = hit?.summary
-        let approvalId = UUID()
-        card.approvalId = approvalId
-        card.status = .awaitingApproval
-        ctx.session.pendingApprovals += 1
-        AccessibilityNotification.Announcement(
-            String(localized: "Waiting for approval: \(String(command.prefix(60)))")).post()
-        let approval = await ctx.run.approvals.wait(for: approvalId, cancelled: .cancelled)
-        ctx.session.pendingApprovals = max(0, ctx.session.pendingApprovals - 1)
-        card.approvalId = nil
-        // A stop / delete may have happened while the card was waiting: never act for a stale turn.
-        guard engine.isCurrent(turn) else {
-            if !card.status.isFinished { card.status = .cancelled }
-            return .string(AIToolHistory.cancelledBeforeApproval)
+        let confirmHit = hit?.tier == .confirm
+        card.warning = confirmHit ? hit?.summary : nil
+        card.approvalHostId = hostIdForSession
+        card.approvalSessionId = session.id.uuidString
+        card.hasApprovalHost = hostIdForSession != nil
+
+        // A remembered grant or auto mode skips the card (never for a confirm-tier rule).
+        let granted = !confirmHit && PermissionGrants.isGranted(
+            capabilityId: spec.capabilityId, command: command, hostId: hostIdForSession,
+            grants: settings.permissionGrants)
+        let autoAllowed = granted || (mode == .auto && !confirmHit)
+        var outcome: Approval = .run
+        if !autoAllowed {
+            // "Always allow" is offered only for grantable commands (not confirm-tier,
+            // not high-risk prefixes, no command substitution, wrappable commands).
+            card.canAlwaysAllow = PermissionGrants.canAlwaysAllow(
+                command: command, skipShellRules: serial,
+                disabled: settings.disabledBlockBuiltIns, userRules: settings.userBlockRules)
+            let approvalId = UUID()
+            card.approvalId = approvalId
+            card.status = .awaitingApproval
+            ctx.session.pendingApprovals += 1
+            AccessibilityNotification.Announcement(
+                String(localized: "Waiting for approval: \(String(command.prefix(60)))")).post()
+            let approval = await ctx.run.approvals.wait(for: approvalId, cancelled: .cancelled, timedOut: .timedOut)
+            ctx.session.pendingApprovals = max(0, ctx.session.pendingApprovals - 1)
+            card.approvalId = nil
+            card.canAlwaysAllow = false
+            // A stop / delete may have happened while the card was waiting: never act for a stale turn.
+            guard engine.isCurrent(turn) else {
+                if !card.status.isFinished { card.status = .cancelled }
+                return .string(AIToolHistory.cancelledBeforeApproval)
+            }
+            switch approval {
+            case .cancelled:
+                card.status = .cancelled
+                return .string(AIToolHistory.cancelledBeforeApproval)
+            case .timedOut:
+                card.status = .rejected
+                card.detail = String(localized: "Approval timed out")
+                return Self.error("The approval request timed out. The command was not run.")
+            case .reject:
+                card.status = .rejected
+                return .string("The user rejected this command. Do not retry it; ask how to proceed.")
+            case .always(let hostOnly):
+                if !confirmHit { saveGrants(for: card, hostOnly: hostOnly, skipShellRules: serial) }
+            case .run, .typeIntoTerminal:
+                outcome = approval
+            }
         }
-        switch approval {
-        case .cancelled:
-            card.status = .cancelled
-            return .string(AIToolHistory.cancelledBeforeApproval)
-        case .reject:
-            card.status = .rejected
-            return .string("The user rejected this command. Do not retry it; ask how to proceed.")
-        case .typeIntoTerminal, .run:
-            break
-        }
-        // Check again right before acting (rules or scope may have changed while waiting).
-        if let again = CommandBlocklist.check(command, skipShellRules: serial), again.tier == .hardDeny {
+        // Check again right before acting (rules may have changed while waiting).
+        let recheck = CommandBlocklist.check(command, skipShellRules: serial,
+                                             disabled: settings.disabledBlockBuiltIns, userRules: settings.userBlockRules)
+        if let again = recheck, again.tier == .hardDeny || (!confirmHit && again.tier == .confirm) {
             card.status = .blocked
             card.detail = again.summary
             return Self.blocked(again)
@@ -250,9 +292,9 @@ extension AIAgentRuntime {
             return Self.error("Session is not connected")
         }
 
-        if approval == .typeIntoTerminal {
+        if outcome == .typeIntoTerminal {
             // Only this session (no broadcast), and no Return: the user reviews and runs it (D-08).
-            session.deliverInput(ArraySlice(Array(command.utf8)))
+            session.typeWithoutRunning(command)
             card.status = .typed
             return .object([
                 "typedIntoTerminal": .bool(true), "sessionId": .string(session.id.uuidString),
@@ -261,6 +303,7 @@ extension AIAgentRuntime {
         }
 
         card.status = .running
+        ctx.run.runner.inactivityTimeout = TimeInterval(settings.commandTimeout)
         let result = await ctx.run.runner.execute(command, in: session, beforeSend: {
             engine.isCurrent(turn)
         }, onSent: {
@@ -289,6 +332,121 @@ extension AIAgentRuntime {
 
     static func blocked(_ rule: BlockRule) -> JSONValue {
         error("Command blocked by safety policy. Rule: \(rule.id) (\(rule.summary)). Do not try to bypass it with wrappers or alternate shells.")
+    }
+
+    // MARK: Shared gate for P1 tools
+
+    /// The card of a tool call (created when the reply was mirrored).
+    func card(for call: AIToolCall, _ ctx: AIToolContext) -> AIToolCallState {
+        ctx.session.toolCall(call.id) ?? {
+            let c = AIToolCallState(call: AIChatToolCall(call), run: nil)
+            ctx.session.messages.last { $0.role == .assistant }?.toolCalls.append(c)
+            return c
+        }()
+    }
+
+    /// Policy check → blocklist pre-check (for command tools) → grants → auto →
+    /// approval card (with timeout / always-allow). Returns nil when the tool
+    /// may proceed, or the tool-result text when it must stop here.
+    func evaluateTool(_ call: AIToolCall, spec: AgentToolSpec, ctx: AIToolContext,
+                      card: AIToolCallState, targetLabel: String?,
+                      command: String? = nil, hostId: String? = nil,
+                      sessionId: String? = nil, skipShellRules: Bool = false,
+                      forceApproval: Bool = false, summary: String? = nil) async -> String? {
+        let policy = spec.policy
+        let mode = settings.permissionMode
+        card.target = targetLabel
+        card.approvalHostId = hostId
+        card.approvalSessionId = sessionId
+        card.hasApprovalHost = hostId != nil
+        if let command { card.command = command }
+        if let summary { card.summary = summary }
+
+        let needsApproval = (policy.write && !policy.bypassesApproval) || forceApproval
+        if !needsApproval {
+            if policy.write && mode == .observer && !policy.bypassesObserverBlock {
+                card.status = .blocked
+                card.detail = String(localized: "Observer mode blocks write operations.")
+                return Self.error("Observer mode blocks write operations.").jsonString
+            }
+            if policy.write { card.status = .running }
+            return nil
+        }
+        if mode == .observer {
+            card.status = .blocked
+            card.detail = String(localized: "Observer mode blocks write operations.")
+            return Self.error("Observer mode blocks write operations.").jsonString
+        }
+        var confirmHit = false
+        if let command {
+            let hit = CommandBlocklist.check(command, skipShellRules: skipShellRules,
+                                             disabled: settings.disabledBlockBuiltIns, userRules: settings.userBlockRules)
+            if let hit, hit.tier == .hardDeny {
+                card.status = .blocked
+                card.detail = hit.summary
+                return Self.blocked(hit).jsonString
+            }
+            confirmHit = hit?.tier == .confirm
+            card.warning = confirmHit ? hit?.summary : nil
+        }
+        let granted = !forceApproval && !confirmHit && PermissionGrants.isGranted(
+            capabilityId: spec.capabilityId, command: command, hostId: hostId, grants: settings.permissionGrants)
+        if granted || (mode == .auto && !confirmHit && !forceApproval) {
+            card.status = .running
+            return nil
+        }
+        card.canAlwaysAllow = forceApproval ? false : (command != nil
+            ? PermissionGrants.canAlwaysAllow(command: command!, skipShellRules: skipShellRules,
+                                              disabled: settings.disabledBlockBuiltIns, userRules: settings.userBlockRules)
+            : (policy.grantable && !confirmHit))
+        let approvalId = UUID()
+        card.approvalId = approvalId
+        card.status = .awaitingApproval
+        ctx.session.pendingApprovals += 1
+        AccessibilityNotification.Announcement(
+            String(localized: "Waiting for approval: \(spec.name)")).post()
+        let approval = await ctx.run.approvals.wait(for: approvalId, cancelled: .cancelled, timedOut: .timedOut)
+        ctx.session.pendingApprovals = max(0, ctx.session.pendingApprovals - 1)
+        card.approvalId = nil
+        card.canAlwaysAllow = false
+        guard ctx.run.engine.isCurrent(ctx.turn) else {
+            if !card.status.isFinished { card.status = .cancelled }
+            return JSONValue.string(AIToolHistory.cancelledBeforeApproval).jsonString
+        }
+        switch approval {
+        case .cancelled:
+            card.status = .cancelled
+            return JSONValue.string(AIToolHistory.cancelledBeforeApproval).jsonString
+        case .timedOut:
+            card.status = .rejected
+            card.detail = String(localized: "Approval timed out")
+            return Self.error("The approval request timed out. The command was not run.").jsonString
+        case .reject:
+            card.status = .rejected
+            return JSONValue.string("The user rejected this command. Do not retry it; ask how to proceed.").jsonString
+        case .typeIntoTerminal:
+            // Only terminal_execute has a "Type into Terminal" action (it types
+            // the command instead of running it). For every other tool this
+            // outcome is impossible from the UI, so treat it as a rejection
+            // rather than silently running the tool (T2).
+            card.status = .rejected
+            return JSONValue.string("The user rejected this command. Do not retry it; ask how to proceed.").jsonString
+        case .always(let hostOnly):
+            if !confirmHit { saveGrants(for: card, hostOnly: hostOnly, command: command, skipShellRules: skipShellRules) }
+        case .run:
+            break
+        }
+        if let command {
+            let again = CommandBlocklist.check(command, skipShellRules: skipShellRules,
+                                               disabled: settings.disabledBlockBuiltIns, userRules: settings.userBlockRules)
+            if let again, again.tier == .hardDeny || (!confirmHit && again.tier == .confirm) {
+                card.status = .blocked
+                card.detail = again.summary
+                return Self.blocked(again).jsonString
+            }
+        }
+        card.status = .running
+        return nil
     }
 
     /// Result shapes of spec-appendix-tools.md §2.2 / §4.4.

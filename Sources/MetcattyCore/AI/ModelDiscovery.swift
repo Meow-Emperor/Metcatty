@@ -185,13 +185,6 @@ enum AIHTTPProbe {
         var error: String?
     }
 
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 30
-        return URLSession(configuration: config)
-    }()
-
     static func get(_ urlString: String, headers: [String: String], skipTLSVerify: Bool) async -> Response {
         guard let url = URL(string: urlString), let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
             return Response(status: nil, data: nil, error: "Only HTTP(S) URLs are allowed")
@@ -200,7 +193,7 @@ enum AIHTTPProbe {
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
         do {
             let delegate = ProbeDelegate(skipTLSVerify: skipTLSVerify)
-            let (data, response) = try await session.data(for: request, delegate: delegate)
+            let (data, response) = try await AIHTTPTransport.probe.data(for: request, delegate: delegate)
             if data.count > 10 * 1024 * 1024 { return Response(status: nil, data: nil, error: "Response body exceeded maximum size (10MB)") }
             return Response(status: (response as? HTTPURLResponse)?.statusCode, data: data, error: nil)
         } catch {

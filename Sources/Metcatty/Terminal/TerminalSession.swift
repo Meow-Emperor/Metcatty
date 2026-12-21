@@ -136,6 +136,9 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
     @ObservationIgnored private var inReceive = false
     /// True while the AI runs a command here (one at a time per terminal).
     @ObservationIgnored var aiExecActive = false
+    /// True when the AI opened this session (host_open); only such sessions
+    /// may be closed by `session_close`.
+    @ObservationIgnored var openedByAI = false
     /// OSC 133 state: a command is running (C after the last A/B).
     @ObservationIgnored private(set) var osc133Running = false
     /// Cursor position recorded at OSC 133;B (end of prompt), if any.
@@ -297,6 +300,24 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
     /// Types text into the terminal as if the user had typed it.
     func send(_ text: String) {
         terminalView?.send(data: ArraySlice(Array(text.utf8)))
+    }
+
+    /// Types text for the user to review WITHOUT running it. Line breaks are
+    /// never sent directly as Return: when the shell uses bracketed paste
+    /// mode the whole text is pasted literally; otherwise newlines are folded
+    /// into spaces so a pasted multi-line snippet cannot execute by itself.
+    func typeWithoutRunning(_ text: String) {
+        let bracketed = terminalView?.terminalInputStateSnapshot()?.bracketedPasteMode ?? false
+        if bracketed, text.contains(where: { $0 == "\n" || $0 == "\r" }) {
+            let wrapped = "\u{1B}[200~" + text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n") + "\u{1B}[201~"
+            deliverInput(ArraySlice(Array(wrapped.utf8)))
+            return
+        }
+        let flat = text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+        deliverInput(ArraySlice(Array(flat.utf8)))
     }
 
     private func rebuildCodecs() {

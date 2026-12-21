@@ -170,6 +170,8 @@ public struct PTYExecParser: Sendable {
     /// Raw output between the start and end markers (ANSI still present).
     public private(set) var output = ""
     public private(set) var droppedBytes = 0
+    /// Cumulative characters appended after the start marker (monotonic).
+    public private(set) var totalAppendedChars = 0
     private var pre = ""
     private var endSearchFrom = 0
 
@@ -201,6 +203,7 @@ public struct PTYExecParser: Sendable {
     }
 
     private mutating func append(_ text: String) {
+        totalAppendedChars += text.count
         output += text
         let size = output.utf8.count
         if size > captureLimitBytes {

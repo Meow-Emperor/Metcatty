@@ -29,6 +29,70 @@ final class AISettingsStore {
     }
     /// configId → an API key is stored. Updated on save / delete / refresh.
     private(set) var hasKey: [String: Bool] = [:]
+    /// Global Catty Agent permission mode (`ai.permissionMode`, default confirm).
+    var permissionMode: AIPermissionMode {
+        didSet { write(permissionMode.rawValue, Keys.permissionMode) }
+    }
+    /// Max characters of one tool result sent to the model (2 000–200 000, default 24 000).
+    var toolOutputMaxChars: Int {
+        didSet {
+            let clamped = ToolResultFitter.normalizedMaxChars(toolOutputMaxChars)
+            if clamped != toolOutputMaxChars { toolOutputMaxChars = clamped; return }
+            write(toolOutputMaxChars, Keys.toolOutputMaxChars)
+        }
+    }
+    /// Tool-loop step limit (1–1000, default 200).
+    var maxIterations: Int {
+        didSet {
+            let clamped = min(max(maxIterations, 1), 1000)
+            if clamped != maxIterations { maxIterations = clamped; return }
+            write(maxIterations, Keys.maxIterations)
+        }
+    }
+    /// Seconds without output before an execute command times out (default 60).
+    var commandTimeout: Int {
+        didSet {
+            let clamped = min(max(commandTimeout, 1), 86_400)
+            if clamped != commandTimeout { commandTimeout = clamped; return }
+            write(commandTimeout, Keys.commandTimeout)
+        }
+    }
+    /// Seconds of silence before the model stream times out (default 120).
+    var responseIdleTimeout: Int {
+        didSet {
+            let clamped = min(max(responseIdleTimeout, 1), 86_400)
+            if clamped != responseIdleTimeout { responseIdleTimeout = clamped; return }
+            write(responseIdleTimeout, Keys.responseIdleTimeout)
+        }
+    }
+    /// Rules added by the user in Settings → Security (tier hardDeny or confirm).
+    var userBlockRules: [BlockRule] {
+        didSet { write(try? JSONEncoder().encode(userBlockRules), Keys.userBlockRules) }
+    }
+    /// Ids of built-in confirm rules switched off (hard-deny rules cannot be disabled).
+    var disabledBlockBuiltIns: Set<String> {
+        didSet { write(try? JSONEncoder().encode(Array(disabledBlockBuiltIns).sorted()), Keys.disabledBuiltIns) }
+    }
+    /// Remembered "always allow" approvals (`ai.permissionGrants`).
+    var permissionGrants: [PermissionGrant] {
+        didSet {
+            let cleaned = PermissionGrants.sanitize(permissionGrants)
+            if cleaned != permissionGrants { permissionGrants = cleaned; return }
+            write(try? JSONEncoder().encode(cleaned), Keys.permissionGrants)
+        }
+    }
+    /// Thinking-depth chip override (`ai.thinkingLevel`); nil = provider default.
+    var thinkingEffort: String? {
+        didSet { write(thinkingEffort, Keys.thinkingLevel) }
+    }
+    /// Slash-triggered quick messages (`ai.quickMessages`, sanitize on write).
+    var quickMessages: [AIQuickMessage] {
+        didSet {
+            let cleaned = AIQuickMessages.sanitize(quickMessages)
+            if cleaned != quickMessages { quickMessages = cleaned; return }
+            write(try? JSONEncoder().encode(cleaned), Keys.quickMessages)
+        }
+    }
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let secrets: SecretStore
@@ -41,6 +105,16 @@ final class AISettingsStore {
         static let activeModel = "ai.activeModel"
         static let autoTitle = "ai.autoLLMTitle"
         static let messageCap = "ai.sessionMessageCap"
+        static let permissionMode = "ai.permissionMode"
+        static let toolOutputMaxChars = "ai.toolOutputMaxChars"
+        static let maxIterations = "ai.maxIterations"
+        static let commandTimeout = "ai.commandTimeout"
+        static let responseIdleTimeout = "ai.responseIdleTimeout"
+        static let userBlockRules = "ai.blocklist.userRules"
+        static let disabledBuiltIns = "ai.blocklist.disabledBuiltIns"
+        static let permissionGrants = "ai.permissionGrants"
+        static let thinkingLevel = "ai.thinkingLevel"
+        static let quickMessages = "ai.quickMessages"
         // Stage 2 storage (one config per preset) and stage 0 single endpoint.
         static let legacyDict = "ai.providers"
         static let legacyActive = "ai.activeProvider"
@@ -58,6 +132,28 @@ final class AISettingsStore {
         activeModel = defaults.string(forKey: Keys.activeModel)
         autoLLMTitle = defaults.object(forKey: Keys.autoTitle) as? Bool ?? true
         sessionMessageCap = AIChatTrim.clampCap(defaults.object(forKey: Keys.messageCap) as? Int ?? AIChatTrim.defaultCap)
+        permissionMode = AIPermissionMode(stored: defaults.string(forKey: Keys.permissionMode))
+        toolOutputMaxChars = ToolResultFitter.normalizedMaxChars(defaults.object(forKey: Keys.toolOutputMaxChars) as? Int)
+        let iterations = defaults.object(forKey: Keys.maxIterations) as? Int ?? 200
+        maxIterations = min(max(iterations, 1), 1000)
+        let cmdTimeout = defaults.object(forKey: Keys.commandTimeout) as? Int ?? 60
+        commandTimeout = min(max(cmdTimeout, 1), 86_400)
+        let idleTimeout = defaults.object(forKey: Keys.responseIdleTimeout) as? Int ?? 120
+        responseIdleTimeout = min(max(idleTimeout, 1), 86_400)
+        let loadedRules = defaults.data(forKey: Keys.userBlockRules)
+            .flatMap { try? JSONDecoder().decode([BlockRule].self, from: $0) } ?? []
+        userBlockRules = loadedRules.filter { CommandBlocklist.isUsablePattern($0.pattern) }
+        let loadedDisabled = defaults.data(forKey: Keys.disabledBuiltIns)
+            .flatMap { try? JSONDecoder().decode([String].self, from: $0) } ?? []
+        disabledBlockBuiltIns = Set(loadedDisabled)
+        let loadedGrants = defaults.data(forKey: Keys.permissionGrants)
+            .flatMap { try? JSONDecoder().decode([PermissionGrant].self, from: $0) } ?? []
+        permissionGrants = PermissionGrants.sanitize(loadedGrants)
+        let effort = defaults.string(forKey: Keys.thinkingLevel)
+        thinkingEffort = (effort?.isEmpty ?? true) ? nil : effort
+        let loadedQuick = defaults.data(forKey: Keys.quickMessages)
+            .flatMap { try? JSONDecoder().decode([AIQuickMessage].self, from: $0) } ?? []
+        quickMessages = AIQuickMessages.sanitize(loadedQuick)
         if loaded.migrated { saveProviders(); write(activeProviderId, Keys.active) }
         if persist { migrateLegacyKey() }
         if let id = activeProviderId { refreshKey(for: id) }

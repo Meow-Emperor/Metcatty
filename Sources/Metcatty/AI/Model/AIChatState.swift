@@ -24,14 +24,25 @@ final class AIToolCallState: Identifiable {
     var invisible = false
     var detail: String?
     var warning: String?
+    /// Human-readable description of a non-command tool action (approval card).
+    var summary: String?
     /// Key in the session's ApprovalBroker while waiting.
     @ObservationIgnored var approvalId: UUID?
+    /// Whether the approval card may offer "Always allow" (stage 5).
+    var canAlwaysAllow = false
+    /// Whether the target has a host id (offers "this host" scope).
+    var hasApprovalHost = false
+    /// Host id of the target session (nil for local terminals), used when saving grants.
+    @ObservationIgnored var approvalHostId: String?
+    /// Session id of the target (used by non-command tools).
+    @ObservationIgnored var approvalSessionId: String?
 
     init(call: AIChatToolCall, run: AIToolRunInfo?) {
         id = call.id; name = call.name; arguments = call.arguments; replay = call.replay
         status = run?.status ?? .queued
         target = run?.target; command = run?.command; output = run?.output; exitCode = run?.exitCode
         invisible = run?.invisible ?? false; detail = run?.detail; warning = run?.warning
+        summary = run?.summary
         // A card left waiting / running by an earlier run of the app.
         if !status.isFinished, run != nil { status = .interrupted }
     }
@@ -40,17 +51,13 @@ final class AIToolCallState: Identifiable {
 
     var runInfo: AIToolRunInfo {
         AIToolRunInfo(status: status, target: target, command: command, output: output, exitCode: exitCode,
-                      invisible: invisible ? true : nil, detail: detail, warning: warning)
+                      invisible: invisible ? true : nil, detail: detail, warning: warning, summary: summary)
     }
 
-    /// The command shown in the card header: the frozen command, else the
-    /// `command` argument, else nil (the tool name is shown instead).
-    var displayCommand: String? {
-        if let command { return command }
-        guard let data = arguments.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        return obj["command"] as? String
-    }
+    /// The command shown in the card header: only the frozen command set by the
+    /// tool handler. Never read `arguments["command"]` (a model could add a
+    /// fake `command` field to a non-command tool call and spoof the card).
+    var displayCommand: String? { command }
 }
 
 @MainActor
@@ -129,15 +136,20 @@ final class AIChatSessionState: Identifiable {
     var isRunning = false
     /// Approval cards currently waiting in this chat.
     var pendingApprovals = 0
+    /// `/compact` summary replacing older messages on the wire.
+    var compaction: AIContextCompactionRecord?
+    /// Estimated context usage shown by the ring (nil until a turn has run).
+    var contextUsage: AIContextUsage?
 
     init(_ s: AIChatSession) {
         id = s.id; title = s.title; scope = s.scope; createdAt = s.createdAt; updatedAt = s.updatedAt
         messages = s.messages.map(AIChatMessageState.init)
+        compaction = s.contextCompaction
     }
 
     var snapshot: AIChatSession {
         AIChatSession(id: id, title: title, scope: scope, messages: messages.map(\.snapshot),
-                      createdAt: createdAt, updatedAt: updatedAt)
+                      createdAt: createdAt, updatedAt: updatedAt, contextCompaction: compaction)
     }
 
     var lastMessageAt: Date { messages.last?.timestamp ?? updatedAt }
