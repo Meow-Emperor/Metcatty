@@ -22,6 +22,7 @@ struct AIPanelHeader: View {
         let store = app.aiChats
         HStack(spacing: 8) {
             Label("Catty Agent", systemImage: "sparkles").font(.headline).labelStyle(.titleAndIcon)
+                .lineLimit(1).layoutPriority(1)
             if let title = app.ai.scopeTab?.title {
                 Text(verbatim: title).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }

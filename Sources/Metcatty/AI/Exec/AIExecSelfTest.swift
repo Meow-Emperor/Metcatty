@@ -250,6 +250,22 @@ enum AIExecSelfTestLauncher {
             app.run()
             return true
         }
+        if let dir = env["METCATTY_LAYOUT_SELFTEST"], !dir.isEmpty {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.accessory)
+            let test = LayoutSelfTest(outDir: URL(fileURLWithPath: dir))
+            Task { @MainActor in await test.run() }
+            app.run()
+            return true
+        }
+        if let dir = env["METCATTY_SFTP_SELFTEST"], !dir.isEmpty, let ssh = env["METCATTY_SFTP_SELFTEST_SSH"] {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            let test = SFTPSendSelfTest(outDir: URL(fileURLWithPath: dir), spec: ssh)
+            Task { @MainActor in await test.run() }
+            app.run()
+            return true
+        }
         guard let dir = env["METCATTY_AI_SELFTEST"], !dir.isEmpty else { return false }
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)

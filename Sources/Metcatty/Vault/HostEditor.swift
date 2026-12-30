@@ -78,7 +78,7 @@ struct HostEditorView: View {
             }
             .padding(12)
         }
-        .frame(width: 560, height: 700)
+        .screenFittingFrame(width: 560, height: 700)
         .onReceive(tick) { _ in updateTotpPreview() }
         .onAppear(perform: updateTotpPreview)
     }

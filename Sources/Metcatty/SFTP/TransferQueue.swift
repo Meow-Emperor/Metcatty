@@ -2,6 +2,7 @@
 // Transfer queue shared by all SFTP views (Netcatty SftpTransferQueue +
 // SftpConflictDialog semantics).
 import Foundation
+import MetcattyCore
 import Observation
 
 enum ConflictAction: Equatable { case stop, skip, keepBoth, replace, merge }
@@ -74,16 +75,20 @@ final class TransferQueue {
     /// A batch of top-level sources copied into `targetDir` on `target`.
     /// `move` deletes each source after it was copied successfully.
     /// `onFinished` runs after each item (and again after a retry).
+    /// `targetName` (a host) is shown in front of the folder. `keepMode` gives
+    /// new items the permission bits of their source, as scp does.
     @discardableResult
     func enqueue(
         _ sources: [FileEntry], from source: any FileBackend,
         to targetDir: String, on target: any FileBackend,
-        move: Bool = false, onFinished: @escaping @MainActor () -> Void
+        move: Bool = false, targetName: String? = nil, keepMode: Bool = false,
+        onFinished: @escaping @MainActor () -> Void
     ) -> [TransferItem] {
         let batch = Batch(total: sources.count)
         var created: [TransferItem] = []
         for src in sources where !src.isParentLink {
-            let item = TransferItem(name: src.name, targetDir: targetDir, isUpload: !target.isLocal)
+            let item = TransferItem(name: src.name, targetDir: targetName.map { "\($0):\(targetDir)" } ?? targetDir,
+                                    isUpload: !target.isLocal)
             items.insert(item, at: 0)
             created.append(item)
             let run = { [weak self, weak item] in
@@ -92,7 +97,8 @@ final class TransferQueue {
                 item.transferred = 0
                 self.schedule {
                     item.task = Task {
-                        await self.run(item, src: src, from: source, targetDir: targetDir, on: target, move: move, batch: batch)
+                        await self.run(item, src: src, from: source, targetDir: targetDir, on: target,
+                                       move: move, keepMode: keepMode, batch: batch)
                         self.finishedOne()
                         onFinished()
                     }
@@ -147,10 +153,11 @@ final class TransferQueue {
         }
     }
 
-    private struct Job { let src: String; let dst: String; let isDir: Bool; let size: UInt64 }
+    private struct Job { let src: String; let dst: String; let isDir: Bool; let size: UInt64; let mode: UInt32? }
 
     private func run(_ item: TransferItem, src: FileEntry, from source: any FileBackend,
-                     targetDir: String, on target: any FileBackend, move: Bool, batch: Batch) async {
+                     targetDir: String, on target: any FileBackend,
+                     move: Bool, keepMode: Bool, batch: Batch) async {
         defer { batch.remaining -= 1 }
         if batch.stopped { item.state = .cancelled; return }
         do {
@@ -160,6 +167,9 @@ final class TransferQueue {
                 // Copy onto itself → keep both.
                 dstName = try await uniqueName(src.name, in: targetDir, on: target)
             } else if let existing = try await target.stat(FilePath.join(targetDir, src.name)) {
+                if existing.path == src.path, await isSameMachine(source, target, dir: targetDir) {
+                    throw CopyOntoItself(name: src.name)
+                }
                 switch await ask(existing, src, batch: batch) {
                 case .stop:
                     batch.stopped = true
@@ -196,11 +206,17 @@ final class TransferQueue {
             for job in jobs {
                 try Task.checkCancellation()
                 if job.isDir {
-                    if (try? await target.stat(job.dst)) == nil { try await target.makeDirectory(job.dst) }
+                    if (try? await target.stat(job.dst)) == nil {
+                        try await target.makeDirectory(job.dst)
+                        if keepMode { await applyMode(of: job, on: target) }
+                    }
                     continue
                 }
                 item.currentFile = FilePath.name(job.src)
-                try await copy(job.src, from: source, to: job.dst, on: target, item: item)
+                // Only a merge can hit existing files; those keep their mode.
+                var setMode = keepMode
+                if keepMode, merge { setMode = try await target.stat(job.dst) == nil }
+                try await copy(job, from: source, on: target, setMode: setMode, item: item)
             }
             if move { try await source.remove(src.path, isDirectory: src.isDirectory && !src.isSymlink) }
             item.state = .done
@@ -212,22 +228,38 @@ final class TransferQueue {
         }
     }
 
+    /// Two connections can lead to the same server (two host entries, two
+    /// tabs). Then an equal path is the source itself, and replacing or merging
+    /// would destroy it. A short-lived file made on one side tells for sure.
+    private func isSameMachine(_ a: any FileBackend, _ b: any FileBackend, dir: String) async -> Bool {
+        guard a.id != b.id, !a.isLocal, !b.isLocal else { return false }
+        let probe = FilePath.join(dir, ".metcatty-\(UUID().uuidString)")
+        // Not writable: nothing can be replaced there either.
+        guard (try? await b.createEmptyFile(probe)) != nil else { return false }
+        let seen = try? await a.stat(probe)
+        try? await b.remove(probe, isDirectory: false)
+        return seen != nil
+    }
+
     private func scan(_ entry: FileEntry, from source: any FileBackend, to dst: String, into jobs: inout [Job]) async throws {
         try Task.checkCancellation()
         if entry.isDirectory {
-            jobs.append(Job(src: entry.path, dst: dst, isDir: true, size: 0))
+            jobs.append(Job(src: entry.path, dst: dst, isDir: true, size: 0, mode: entry.isSymlink ? nil : entry.permissions))
             for child in try await source.list(entry.path) {
                 try await scan(child, from: source, to: FilePath.join(dst, child.name), into: &jobs)
             }
         } else {
-            jobs.append(Job(src: entry.path, dst: dst, isDir: false, size: entry.size ?? 0))
+            jobs.append(Job(src: entry.path, dst: dst, isDir: false, size: entry.size ?? 0,
+                            mode: entry.isSymlink ? nil : entry.permissions))
         }
     }
 
-    private func copy(_ src: String, from source: any FileBackend, to dst: String, on target: any FileBackend, item: TransferItem) async throws {
-        let reader = try await source.reader(src)
+    private func copy(_ job: Job, from source: any FileBackend, on target: any FileBackend, setMode: Bool, item: TransferItem) async throws {
+        let reader = try await source.reader(job.src)
         let writer: FileWriter
-        do { writer = try await target.writer(dst) } catch { await reader.close(); throw error }
+        do { writer = try await target.writer(job.dst) } catch { await reader.close(); throw error }
+        // Before the first byte: a private file is never readable by others.
+        if setMode { await applyMode(of: job, on: target) }
         do {
             while let chunk = try await reader.read(max: 256 * 1024) {
                 try Task.checkCancellation()
@@ -243,11 +275,23 @@ final class TransferQueue {
         }
     }
 
+    /// Best effort: some file systems have no permission bits.
+    private func applyMode(of job: Job, on target: any FileBackend) async {
+        guard let source = job.mode, let created = try? await target.stat(job.dst)?.permissions else { return }
+        let mode = FileMode.copied(source: source, created: created, isDirectory: job.isDir)
+        if mode != created { try? await target.setPermissions(job.dst, mode: mode) }
+    }
+
     private func uniqueName(_ name: String, in dir: String, on backend: any FileBackend) async throws -> String {
         var n = 1
         while try await backend.stat(FilePath.join(dir, FilePath.numbered(name, n))) != nil { n += 1 }
         return FilePath.numbered(name, n)
     }
+}
+
+private struct CopyOntoItself: LocalizedError {
+    let name: String
+    var errorDescription: String? { String(localized: "“\(name)” cannot be copied onto itself: both connections lead to the same machine.") }
 }
 
 extension ByteCountFormatter {

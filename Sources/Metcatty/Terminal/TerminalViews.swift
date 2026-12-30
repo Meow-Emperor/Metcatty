@@ -1,5 +1,6 @@
 // Metcatty — GPL-3.0-or-later.
 import AppKit
+import MetcattyCore
 import SwiftTerm
 import SwiftUI
 
@@ -12,7 +13,7 @@ struct WorkspaceTabView: View {
             if let sftp = tab.sftp {
                 SFTPBrowserView(model: sftp)
             } else if let root = tab.root {
-                HSplitView {
+                AdaptiveSplit(idealSecond: 380, showsSecond: tab.showSFTPPanel && tab.focusedSession != nil) {
                     VStack(spacing: 0) {
                         PaneView(node: root, tab: tab)
                             .background(Color(nsColor: model.settings.appearance(for: nil).theme.background))
@@ -23,11 +24,10 @@ struct WorkspaceTabView: View {
                             ComposeBar(tab: tab)
                         }
                     }
-                    .frame(minWidth: 320)
-                    if tab.showSFTPPanel, let session = tab.focusedSession {
+                } second: {
+                    if let session = tab.focusedSession {
                         SFTPSidePanel(model: tab.sidePanel(for: session, transfers: model.transfers))
                             .id(session.id)
-                            .frame(minWidth: 300, idealWidth: 380, maxWidth: 700)
                     }
                 }
                 .toolbar {
@@ -173,15 +173,51 @@ struct PaneView: View {
     var body: some View {
         if let session = node.session {
             TerminalPane(session: session, tab: tab)
-        } else if node.axis == .horizontal {
-            HSplitView {
-                ForEach(node.children) { PaneView(node: $0, tab: tab) }
-            }
         } else {
-            VSplitView {
-                ForEach(node.children) { PaneView(node: $0, tab: tab) }
-            }
+            PaneSplit(node: node, tab: tab)
         }
+    }
+}
+
+/// Resizable panes next to or above each other. `HSplitView` / `VSplitView`
+/// are not used here: they extend under the window toolbar, which hides the
+/// first lines and the close button, and their minimum sizes can push panes
+/// out of the window.
+private struct PaneSplit: View {
+    let node: PaneNode
+    let tab: WorkspaceTab
+    private let handle: CGFloat = 5
+    private let minimum = 80.0
+
+    var body: some View {
+        GeometryReader { geo in
+            let stacked = node.axis == .vertical
+            let children = node.children
+            let space = (stacked ? geo.size.height : geo.size.width) - handle * CGFloat(max(0, children.count - 1))
+            let lengths = SplitMetrics.lengths(available: space, weights: children.map(\.weight), minimum: minimum)
+            let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            layout {
+                ForEach(Array(children.enumerated()), id: \.element.id) { index, child in
+                    if index > 0 {
+                        // Clear: the terminal background shows through.
+                        SplitDivider(stacked: stacked, thickness: handle, fill: .clear, space: "panes") { position in
+                            move(dividerAfter: index - 1, to: position, lengths: lengths)
+                        }
+                    }
+                    PaneView(node: child, tab: tab)
+                        .frame(width: stacked ? geo.size.width : lengths[index], height: stacked ? lengths[index] : geo.size.height)
+                        .clipped()
+                }
+            }
+            .coordinateSpace(.named("panes"))
+        }
+    }
+
+    private func move(dividerAfter index: Int, to position: CGFloat, lengths: [Double]) {
+        let start = lengths[..<index].reduce(0, +) + Double(handle) * Double(index)
+        let moved = SplitMetrics.moveDivider(after: index, to: Double(position) - start, lengths: lengths, minimum: minimum)
+        guard moved != lengths, moved.count == node.children.count else { return }
+        for (child, length) in zip(node.children, moved) { child.weight = length }
     }
 }
 
@@ -218,7 +254,6 @@ struct TerminalPane: View {
             }
             .overlay(alignment: .bottomTrailing) { recordingBadge }
             .onHover { hovering = $0 }
-            .frame(minWidth: 160, minHeight: 80)
     }
 
     /// Small “● REC” pill while the session log records; click stops it.

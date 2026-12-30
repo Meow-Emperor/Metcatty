@@ -74,6 +74,15 @@ class TerminalSession: Identifiable, TerminalViewDelegate {
         highlighter = settings.makeHighlighter()
     }
 
+    /// `currentDirectory` as a path: OSC 7 reports `file://host/path`; plain
+    /// paths are accepted too.
+    var workingDirectory: String? {
+        guard let raw = currentDirectory, !raw.isEmpty else { return nil }
+        if raw.hasPrefix("/") { return raw }
+        guard let path = URL(string: raw)?.path, !path.isEmpty else { return nil }
+        return path
+    }
+
     var isLocal: Bool { true }
     func start() {}
     /// Ends the session; the log is flushed synchronously so nothing is lost.

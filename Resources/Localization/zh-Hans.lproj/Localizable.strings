@@ -955,3 +955,13 @@
 "Edit quick message" = "编辑快捷消息";
 "Delete quick message" = "删除快捷消息";
 "Remove Rule" = "移除规则";
+
+/* MARK: - SFTP copy to session / host */
+"Copy to Session/Host" = "复制到会话/主机";
+"Open Sessions" = "已打开的会话";
+"Hosts" = "主机";
+"Copy to %@" = "复制到 %@";
+"Connecting to %@…" = "正在连接 %@…";
+"Suggested folders" = "常用目录";
+"Absolute path, or relative to the home folder. The data passes through this Mac." = "绝对路径，或相对于主目录的路径。数据经由本机中转。";
+"“%@” cannot be copied onto itself: both connections lead to the same machine." = "无法将“%@”复制到它自身：两个连接指向同一台机器。";

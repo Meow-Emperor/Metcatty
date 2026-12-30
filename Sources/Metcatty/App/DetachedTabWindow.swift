@@ -24,7 +24,7 @@ struct DetachedTabWindow: View {
                 Color.clear.onAppear { dismiss() }
             }
         }
-        .frame(minWidth: 600, minHeight: 360)
+        .frame(minWidth: 420, minHeight: 360)
     }
 }
 
@@ -46,16 +46,26 @@ struct WindowObserver: NSViewRepresentable {
     final class ObserverView: NSView {
         private var config: WindowObserver?
         private var token: NSObjectProtocol?
+        private var screenToken: NSObjectProtocol?
 
         func configure(_ c: WindowObserver) { config = c }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let token { NotificationCenter.default.removeObserver(token) }
+            if let screenToken { NotificationCenter.default.removeObserver(screenToken) }
             token = nil
+            screenToken = nil
             guard let window, let config else { return }
             if let id = config.identifier { window.identifier = NSUserInterfaceItemIdentifier(id) }
             config.onWindow(window)
+            // After SwiftUI restored the saved frame, and when displays change.
+            DispatchQueue.main.async { [weak window] in window?.fitToScreen() }
+            screenToken = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+            ) { [weak window] _ in
+                MainActor.assumeIsolated { window?.fitToScreen() }
+            }
             token = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main) { [weak self] _ in
                 guard let self, let w = self.window else { return }
                 MainActor.assumeIsolated { self.config?.onBecomeKey(w) }
@@ -65,6 +75,7 @@ struct WindowObserver: NSViewRepresentable {
 
         deinit {
             if let token { NotificationCenter.default.removeObserver(token) }
+            if let screenToken { NotificationCenter.default.removeObserver(screenToken) }
         }
     }
 }

@@ -57,6 +57,59 @@ func sessionOrder() {
     check(SessionOrder.below("z", in: tabs).isEmpty)
 }
 
+func splitMetrics() {
+    func first(_ space: Double, _ fraction: Double? = nil, ideal: Double? = nil) -> Double {
+        SplitMetrics.firstLength(available: space, fraction: fraction, idealSecond: ideal, minFirst: 300, minSecond: 300)
+    }
+    check(SplitMetrics.isStacked(width: 599, minFirst: 300, minSecond: 300))
+    check(!SplitMetrics.isStacked(width: 600, minFirst: 300, minSecond: 300))
+    check(first(1000) == 500)
+    check(first(1000, ideal: 380) == 620)
+    // The second part never starts with more than half.
+    check(first(700, ideal: 380) == 350)
+    check(first(1000, 0.4) == 400)
+    // Dragging stops at the minimums.
+    check(first(1000, 0.05) == 300)
+    check(first(1000, 0.99) == 700)
+    // Too small for both minimums: shrink instead of overflowing.
+    check(first(400, 0.9) == 200)
+    check(first(-5) == 0)
+
+    // Terminal panes: share the space by weight, never more than there is.
+    func panes(_ space: Double, _ weights: [Double]) -> [Double] {
+        SplitMetrics.lengths(available: space, weights: weights, minimum: 80)
+    }
+    check(panes(900, [1, 1, 1]) == [300, 300, 300])
+    check(panes(1000, [3, 1]) == [750, 250])
+    check(panes(1000, [100, 1, 1]) == [840, 80, 80])
+    check(panes(200, [5, 1, 1, 1]) == [50, 50, 50, 50])
+    check(panes(1000, [1, 1, 1]).reduce(0, +) == 1000)
+    check(panes(-5, [1, 1]) == [0, 0])
+    check(panes(500, []).isEmpty)
+    // A divider only changes its two neighbours and stops at the minimum.
+    check(SplitMetrics.moveDivider(after: 0, to: 200, lengths: [300, 300, 300], minimum: 80) == [200, 400, 300])
+    check(SplitMetrics.moveDivider(after: 1, to: 900, lengths: [300, 300, 300], minimum: 80) == [300, 520, 80])
+    check(SplitMetrics.moveDivider(after: 0, to: 10, lengths: [50, 50], minimum: 80) == [50, 50])
+    check(SplitMetrics.moveDivider(after: 2, to: 10, lengths: [300, 300, 300], minimum: 80) == [300, 300, 300])
+}
+
+func fileModes() {
+    func file(_ source: UInt32, _ created: UInt32) -> UInt32 { FileMode.copied(source: source, created: created, isDirectory: false) }
+    func dir(_ source: UInt32, _ created: UInt32) -> UInt32 { FileMode.copied(source: source, created: created, isDirectory: true) }
+    check(file(0o755, 0o644) == 0o755)
+    check(file(0o600, 0o644) == 0o600)
+    check(file(0o400, 0o644) == 0o400)
+    // The target's umask still applies.
+    check(file(0o777, 0o644) == 0o755)
+    check(file(0o755, 0o600) == 0o700)
+    // setuid / setgid / sticky are not copied.
+    check(file(0o4755, 0o644) == 0o755)
+    check(dir(0o700, 0o755) == 0o700)
+    check(dir(0o777, 0o755) == 0o755)
+    // A read-only folder must stay writable for its content.
+    check(dir(0o555, 0o755) == 0o755)
+}
+
 func safeStorageRoundTrip() throws {
     let s = ElectronSafeStorage(password: "secret-password")
     let blob = try s.encrypt(Data("hello 世界".utf8))
@@ -918,6 +971,8 @@ await MainActor.run {
     run("hostDecodesNetcattyShapeLeniently", hostDecodesNetcattyShapeLeniently)
     run("groupTree", groupTree)
     run("sessionOrder", sessionOrder)
+    run("fileModes", fileModes)
+    run("splitMetrics", splitMetrics)
     run("safeStorageRoundTrip", safeStorageRoundTrip)
     run("importEncryptedBackupWithFieldSecrets", importEncryptedBackupWithFieldSecrets)
     run("importPlainPayloadDoesNotTouchKeychain", importPlainPayloadDoesNotTouchKeychain)

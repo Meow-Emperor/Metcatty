@@ -12,6 +12,8 @@ final class PaneNode: Identifiable {
     var session: TerminalSession?
     var axis: SplitAxis = .horizontal
     var children: [PaneNode] = []
+    /// Share of the parent's space, relative to the siblings.
+    var weight: Double = 1
     @ObservationIgnored weak var parent: PaneNode?
 
     init(session: TerminalSession) { self.session = session }
@@ -102,6 +104,8 @@ final class WorkspaceTab: Identifiable {
         guard let focusedId = focusedSession?.id, let leaf = root.leaf(for: focusedId) else { return }
         let newLeaf = PaneNode(session: newSession)
         if let parent = leaf.parent, parent.axis == axis, let idx = parent.children.firstIndex(where: { $0 === leaf }) {
+            // The new pane gets an average share; the others keep their proportions.
+            newLeaf.weight = parent.children.reduce(0) { $0 + $1.weight } / Double(parent.children.count)
             parent.children.insert(newLeaf, at: idx + 1)
             newLeaf.parent = parent
         } else {

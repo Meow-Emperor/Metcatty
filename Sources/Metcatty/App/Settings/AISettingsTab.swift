@@ -222,7 +222,7 @@ private struct AIProviderEditor: View {
             Divider()
             footer
         }
-        .frame(width: 560, height: 600)
+        .screenFittingFrame(width: 560, height: 600)
         .onAppear(perform: loadKey)
         .onChange(of: connectionKey) { invalidate() }
     }

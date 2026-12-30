@@ -15,7 +15,7 @@ struct SettingsView: View {
             AISettingsTab().tabItem { Label("Catty Agent", systemImage: "sparkles") }
             SecuritySettingsTab().tabItem { Label("Security", systemImage: "lock") }
         }
-        .frame(width: 680, height: 600)
+        .screenFittingFrame(width: 680, height: 600)
     }
 }
 
@@ -180,7 +180,7 @@ private struct ThemeEditor: View {
             }
             .padding(12)
         }
-        .frame(width: 520, height: 600)
+        .screenFittingFrame(width: 520, height: 600)
     }
 
     private func binding(_ i: Int) -> Binding<Color> {

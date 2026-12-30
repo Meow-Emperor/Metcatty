@@ -141,7 +141,7 @@ struct KeyEditor: View {
             }
             .padding(12)
         }
-        .frame(width: 520, height: 660)
+        .screenFittingFrame(width: 520, height: 660)
         .onChange(of: importingCert) { if importingCert { certMode = true; importing = true; importingCert = false } }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.data, .text]) { result in
             let isCert = certMode

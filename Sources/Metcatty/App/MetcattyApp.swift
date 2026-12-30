@@ -59,7 +59,7 @@ struct MetcattyApp: App {
             ContentView()
                 .environment(model)
                 .environment(\.locale, model.settings.locale ?? .current)
-                .frame(minWidth: 900, minHeight: 560)
+                .metcattyMainFrame()
         }
         .windowToolbarStyle(.unified)
         .commands { MetcattyCommands(model: model) }
@@ -77,6 +77,12 @@ struct MetcattyApp: App {
                 .environment(\.locale, model.settings.locale ?? .current)
         }
     }
+}
+
+extension View {
+    /// Smallest size of the main window: sidebar (200), content (320) and AI
+    /// panel (300) side by side.
+    func metcattyMainFrame() -> some View { frame(minWidth: 830, minHeight: 480) }
 }
 
 struct MetcattyCommands: Commands {

@@ -143,7 +143,8 @@ struct ConnectionLogsView: View {
         let entries = model.connectionLogs.entries.filter {
             q.isEmpty || $0.hostLabel.lowercased().contains(q) || $0.address.lowercased().contains(q) || ($0.message ?? "").lowercased().contains(q)
         }
-        HSplitView {
+        let detail = selection.flatMap { id in entries.first { $0.id == id } }
+        AdaptiveSplit(minFirst: 320, minSecond: 240, idealSecond: 300, showsSecond: detail != nil) {
             Table(entries, selection: $selection) {
                 TableColumn("Status") { e in
                     Label(statusText(e.outcome), systemImage: statusIcon(e.outcome))
@@ -177,8 +178,8 @@ struct ConnectionLogsView: View {
                     model.connect(host)
                 }
             }
-            .frame(minWidth: 420)
-            if let e = selection.flatMap({ id in entries.first { $0.id == id } }) {
+        } second: {
+            if let e = detail {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(e.hostLabel).font(.headline)
@@ -192,7 +193,6 @@ struct ConnectionLogsView: View {
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(minWidth: 240, idealWidth: 300)
             }
         }
         .overlay {

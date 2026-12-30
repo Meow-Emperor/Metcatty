@@ -66,13 +66,29 @@ struct AIComposer: View {
                                  onMoveUp: { moveSlash(-1) }, onMoveDown: { moveSlash(1) })
                     .frame(height: height)
             }
-            HStack(spacing: 8) {
-                ModelPickerChip()
-                ThinkingChip()
-                PermissionModeChip()
-                Spacer(minLength: 4)
-                if let usage = session?.contextUsage { ContextUsageRing(usage: usage) }
-                sendButton
+            // One row when everything fits, otherwise the model gets its own.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    ModelPickerChip()
+                    ThinkingChip()
+                    PermissionModeChip()
+                    Spacer(minLength: 4)
+                    if let usage = session?.contextUsage { ContextUsageRing(usage: usage) }
+                    sendButton
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        ModelPickerChip()
+                        Spacer(minLength: 4)
+                        if let usage = session?.contextUsage { ContextUsageRing(usage: usage) }
+                    }
+                    HStack(spacing: 8) {
+                        ThinkingChip()
+                        PermissionModeChip()
+                        Spacer(minLength: 4)
+                        sendButton
+                    }
+                }
             }
         }
         .padding(8)

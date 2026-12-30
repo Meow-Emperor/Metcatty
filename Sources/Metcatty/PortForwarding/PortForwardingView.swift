@@ -244,7 +244,7 @@ private struct RuleEditor: View {
             }
             .padding(12)
         }
-        .frame(width: 480, height: 600)
+        .screenFittingFrame(width: 480, height: 600)
     }
 
     private var typeDescription: LocalizedStringKey {

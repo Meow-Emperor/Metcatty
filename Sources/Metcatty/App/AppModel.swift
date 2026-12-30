@@ -74,7 +74,7 @@ final class AppModel: SSHInteraction {
     /// Keyboard input is mirrored to the focused pane of every terminal tab
     /// (different sessions), except tabs with `broadcastExcluded`.
     var broadcastEnabled = false
-    let connectionLogs = ConnectionLogStore.live()
+    let connectionLogs: ConnectionLogStore
 
     @ObservationIgnored private(set) lazy var connector = SSHConnector(vault: vault, interaction: self)
     /// Catty Agent provider list, active model and key state (shared by panel and settings).
@@ -96,8 +96,9 @@ final class AppModel: SSHInteraction {
     }
     @ObservationIgnored private let aiStorage: AIStorage
 
-    init(vault: VaultStore? = nil, aiStorage: AIStorage = AIStorage()) {
+    init(vault: VaultStore? = nil, aiStorage: AIStorage = AIStorage(), connectionLogs: ConnectionLogStore? = nil) {
         self.aiStorage = aiStorage
+        self.connectionLogs = connectionLogs ?? .live()
         self.vault = vault ?? VaultStore.live()
         isLocked = settings.appLockEnabled
         if let err = self.vault.lastError { errorMessage = err }

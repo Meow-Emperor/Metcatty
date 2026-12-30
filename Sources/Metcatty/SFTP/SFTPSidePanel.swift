@@ -18,12 +18,7 @@ final class SFTPSidePanelModel {
         pane = FilePaneModel(transfers: transfers)
     }
 
-    /// OSC 7 reports `file://host/path`; plain paths are accepted too.
-    var terminalDirectory: String? {
-        guard let raw = session?.currentDirectory, !raw.isEmpty else { return nil }
-        if raw.hasPrefix("/") { return raw }
-        return URL(string: raw)?.path.nilIfEmpty
-    }
+    var terminalDirectory: String? { session?.workingDirectory }
 
     func start() {
         guard !started, let session else { return }
@@ -90,10 +85,6 @@ final class SFTPSidePanelModel {
         let hook = #" __mc_osc7(){ printf '\e]7;file://%s%s\a' "${HOSTNAME:-$(hostname)}" "$PWD"; }; if [ -n "$ZSH_VERSION" ]; then precmd_functions+=(__mc_osc7); else PROMPT_COMMAND="__mc_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}"; fi; __mc_osc7"#
         session?.send(hook + "\r")
     }
-}
-
-private extension String {
-    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 struct SFTPSidePanel: View {

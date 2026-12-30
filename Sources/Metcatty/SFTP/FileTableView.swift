@@ -9,6 +9,8 @@ import SwiftUI
 enum FileMenuItem {
     case item(String, destructive: Bool = false, action: () -> Void)
     case separator
+    case header(String)
+    case submenu(String, [FileMenuItem])
 }
 
 struct FileTableView: NSViewRepresentable {
@@ -277,7 +279,11 @@ struct FileTableView: NSViewRepresentable {
                 }
                 entries = selectedEntries()
             }
-            for item in parent.menu(entries) {
+            fill(menu, with: parent.menu(entries))
+        }
+
+        private func fill(_ menu: NSMenu, with items: [FileMenuItem]) {
+            for item in items {
                 switch item {
                 case .separator:
                     if menu.items.last.map({ !$0.isSeparatorItem }) ?? false { menu.addItem(.separator()) }
@@ -286,6 +292,14 @@ struct FileTableView: NSViewRepresentable {
                     if destructive {
                         mi.attributedTitle = NSAttributedString(string: title, attributes: [.foregroundColor: NSColor.systemRed])
                     }
+                    menu.addItem(mi)
+                case .header(let title):
+                    menu.addItem(.sectionHeader(title: title))
+                case .submenu(let title, let children):
+                    let mi = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                    let sub = NSMenu(title: title)
+                    fill(sub, with: children)
+                    mi.submenu = sub
                     menu.addItem(mi)
                 }
             }

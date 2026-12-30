@@ -26,6 +26,7 @@ struct FilePaneView<Extra: View>: View {
     @ViewState private var moveText = ""
     @ViewState private var pendingCompress: [FileEntry] = []
     @ViewState private var compressName = ""
+    @ViewState private var sendRequest: SendRequest?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -72,44 +73,26 @@ struct FilePaneView<Extra: View>: View {
                 pane.compress(pendingCompress, name: compressName, format: format)
             }
         }
+        .sheet(item: $sendRequest) { r in
+            SendToHostDialog(request: r) { folder in app.send(r.entries, from: pane, to: r.host, folder: folder) }
+        }
     }
 
     // MARK: Header (host + breadcrumb + actions)
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                hostPicker
-                Spacer(minLength: 4)
-                extraToolbar()
-                Group {
-                    bookmarkMenu
-                    Button { pane.copyPathToPasteboard(pane.path) } label: { Image(systemName: "doc.on.doc") }
-                        .help("Copy current path")
-                    Button { pane.showFilter.toggle(); if !pane.showFilter { pane.filter = "" } } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
-                    }
-                    .help("Filter")
-                    Toggle(isOn: $pane.showHidden) { Image(systemName: pane.showHidden ? "eye" : "eye.slash") }
-                        .toggleStyle(.button)
-                        .help("Show hidden files")
-                    Button { newItemName = ""; newItemIsFolder = true } label: { Image(systemName: "folder.badge.plus") }
-                        .help("New Folder")
-                    Button { newItemName = pane.suggestedNewFileName(); newItemIsFolder = false } label: { Image(systemName: "doc.badge.plus") }
-                        .help("New File")
-                    if !pane.isLocal {
-                        Menu {
-                            Button("Upload Files…") { pane.chooseAndUpload(folders: false) }
-                            Button("Upload Folder…") { pane.chooseAndUpload(folders: true) }
-                        } label: { Image(systemName: "square.and.arrow.up") }
-                        .menuIndicator(.hidden)
-                        .fixedSize()
-                        .help("Upload")
-                    }
-                    Button { pane.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                        .help("Refresh")
+            // Narrow pane: the buttons move below the host name.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    hostPicker.fixedSize()
+                    Spacer(minLength: 4)
+                    actions
                 }
-                .disabled(!pane.isConnected)
+                VStack(alignment: .leading, spacing: 6) {
+                    hostPicker
+                    actions
+                }
             }
             .buttonStyle(.borderless)
             breadcrumb
@@ -124,6 +107,40 @@ struct FilePaneView<Extra: View>: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+    }
+
+    private var actions: some View {
+        HStack(spacing: 6) {
+            extraToolbar()
+            Group {
+                bookmarkMenu
+                Button { pane.copyPathToPasteboard(pane.path) } label: { Image(systemName: "doc.on.doc") }
+                    .help("Copy current path")
+                Button { pane.showFilter.toggle(); if !pane.showFilter { pane.filter = "" } } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                }
+                .help("Filter")
+                Toggle(isOn: $pane.showHidden) { Image(systemName: pane.showHidden ? "eye" : "eye.slash") }
+                    .toggleStyle(.button)
+                    .help("Show hidden files")
+                Button { newItemName = ""; newItemIsFolder = true } label: { Image(systemName: "folder.badge.plus") }
+                    .help("New Folder")
+                Button { newItemName = pane.suggestedNewFileName(); newItemIsFolder = false } label: { Image(systemName: "doc.badge.plus") }
+                    .help("New File")
+                if !pane.isLocal {
+                    Menu {
+                        Button("Upload Files…") { pane.chooseAndUpload(folders: false) }
+                        Button("Upload Folder…") { pane.chooseAndUpload(folders: true) }
+                    } label: { Image(systemName: "square.and.arrow.up") }
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Upload")
+                }
+                Button { pane.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                    .help("Refresh")
+            }
+            .disabled(!pane.isConnected)
+        }
     }
 
     private var bookmarkMenu: some View {
@@ -172,7 +189,6 @@ struct FilePaneView<Extra: View>: View {
             }
         }
         .menuStyle(.borderlessButton)
-        .fixedSize()
         .disabled(!allowHostPicker)
         .help("Select host")
     }
@@ -243,7 +259,7 @@ struct FilePaneView<Extra: View>: View {
             } description: {
                 Text("Choose a local or remote file system to browse")
             } actions: {
-                hostPicker
+                hostPicker.fixedSize()
             }
         case .connected:
             fileTable
@@ -284,6 +300,8 @@ struct FilePaneView<Extra: View>: View {
                 }
             }
             if let copyToOther { items.append(.item(L("Copy to Other Side")) { copyToOther(selected) }) }
+            let targets = app.sendMenu(for: selected, in: pane) { sendRequest = $0 }
+            if !targets.isEmpty { items.append(.submenu(L("Copy to Session/Host"), targets)) }
             if !pane.isLocal { items.append(.item(L("Download…")) { pane.downloadWithPanel(selected) }) }
             items.append(.item(L("Copy")) { pane.copyToPasteboard(selected) })
             items.append(.item(L("Copy File Path")) { pane.copyPathToPasteboard(selected.map(\.path).joined(separator: "\n")) })

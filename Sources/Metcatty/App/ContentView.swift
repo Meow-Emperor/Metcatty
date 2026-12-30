@@ -14,6 +14,7 @@ struct ContentView: View {
                 .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 360)
         } detail: {
             DetailView()
+                .frame(minWidth: 320)
         }
         .inspector(isPresented: $model.showAIPanel) {
             AIAgentPanel()

@@ -9,10 +9,7 @@ struct SFTPBrowserView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HSplitView {
-                side(.left).frame(minWidth: 320)
-                side(.right).frame(minWidth: 320)
-            }
+            AdaptiveSplit { side(.left) } second: { side(.right) }
             if !model.transfers.items.isEmpty {
                 Divider()
                 TransferQueueView(queue: model.transfers, expanded: $queueExpanded, limit: 50)
@@ -80,7 +77,8 @@ private struct SFTPTabStrip: View {
         return HStack(spacing: 4) {
             Circle().fill(dotColor(p)).frame(width: 6, height: 6)
             Image(systemName: p.isLocal ? "laptopcomputer" : "server.rack").font(.caption)
-            Text(verbatim: label(p)).lineLimit(1).font(.callout)
+            Text(verbatim: label(p)).lineLimit(1).truncationMode(.middle).font(.callout)
+                .frame(maxWidth: 180) // keeps the close button visible in a narrow pane
             Button { model.closeTab(p) } label: { Image(systemName: "xmark").font(.caption2) }
                 .buttonStyle(.borderless)
                 .help("Close Tab")
