@@ -205,7 +205,7 @@ Metcatty 现有 AI 功能（Catty Agent）存在异常，要按 Netcatty（`/Use
 
 阶段 0–5 已完成。先做阶段 5 的 GUI 手动核对（见上面“未做”第一条），再进入阶段 6（P2 能力）：P2 工具 25 个（Vault 增删改/分组/备注/身份、片段增删改、端口转发规则增删改、sftp_download/upload、url_fetch/web_search、附件、session_recover）、主机级 `Host.aiMode`、可逆假名隐私模式、网络搜索与 `url_fetch`、附件、上下文管理 P2、全局作用域、跳转导航与代码高亮；以及阶段 5 差距里的工作区作用域、`/chats`、`/rebind`、授权规则导入导出、`normalize`/`disabled` 等。回归：`scripts/ai-e2e.sh`（core-checks）、`scripts/ai-chat-selftest.sh`（聊天运行时）、`METCATTY_AI_SELFTEST`（执行层；SSH 部分需临时 sshd，须先征得用户同意）。
 
-阶段 6 实施计划已出（2026-12-21）：`docs/ai/stage6-plan.md`（批次、文件归属、验收、待决定事项），调研草稿 `docs/ai/stage6/part-tools.md`、`docs/ai/stage6/part-platform.md`；开工前先处理计划第 6 节的待决定事项。
+阶段 6 实施计划已出（2026-12-21）：`docs/ai/stage6-plan.md`（批次、文件归属、验收、待决定事项），调研草稿 `docs/ai/stage6/part-tools.md`、`docs/ai/stage6/part-platform.md`；2026-12-25 已评估并修订，首要目标是内存占用和程序体积尽可能小。**第一个批次是 6.R 资源瘦身**（计划 §3.0，尚未开工，不依赖待决定事项）；6.0 开工前先处理计划第 6 节其余的待决定事项（D21、D22 已定）。
 
 ## 注意事项（规格阶段）
 

@@ -34,6 +34,29 @@ func groupTree() {
     check(!GroupTree.contains(path: "pro", hostGroup: "prod/web"))
 }
 
+func sessionOrder() {
+    let all: (String) -> Bool = { _ in true }
+    let tabs = ["a", "b", "c", "d"]
+    check(SessionOrder.move(tabs, inGroup: all, from: [0], to: 3) == ["b", "c", "a", "d"])
+    check(SessionOrder.move(tabs, inGroup: all, from: [3], to: 0) == ["d", "a", "b", "c"])
+    check(SessionOrder.move(tabs, inGroup: all, from: [1], to: 4) == ["a", "c", "d", "b"])
+    check(SessionOrder.move(tabs, inGroup: all, from: [1], to: 1) == tabs)
+    check(SessionOrder.move(tabs, inGroup: all, from: [1], to: 2) == tabs)
+    check(SessionOrder.move(tabs, inGroup: all, from: [0, 2], to: 4) == ["b", "d", "a", "c"])
+    // Out-of-range offsets (list changed during the drag) leave the order alone.
+    check(SessionOrder.move(tabs, inGroup: all, from: [4], to: 0) == tabs)
+    check(SessionOrder.move(tabs, inGroup: all, from: [0], to: 5) == tabs)
+    // Detached tabs ("X", "Y") keep their slots when attached ones move, and vice versa.
+    let mixed = ["a", "X", "b", "Y", "c"]
+    let attached: (String) -> Bool = { $0 == $0.lowercased() }
+    check(SessionOrder.move(mixed, inGroup: attached, from: [2], to: 0) == ["c", "X", "a", "Y", "b"])
+    check(SessionOrder.move(mixed, inGroup: { !attached($0) }, from: [0], to: 2) == ["a", "Y", "b", "X", "c"])
+
+    check(SessionOrder.below("b", in: tabs) == ["c", "d"])
+    check(SessionOrder.below("d", in: tabs).isEmpty)
+    check(SessionOrder.below("z", in: tabs).isEmpty)
+}
+
 func safeStorageRoundTrip() throws {
     let s = ElectronSafeStorage(password: "secret-password")
     let blob = try s.encrypt(Data("hello 世界".utf8))
@@ -894,6 +917,7 @@ func run(_ name: String, _ body: () throws -> Void) {
 await MainActor.run {
     run("hostDecodesNetcattyShapeLeniently", hostDecodesNetcattyShapeLeniently)
     run("groupTree", groupTree)
+    run("sessionOrder", sessionOrder)
     run("safeStorageRoundTrip", safeStorageRoundTrip)
     run("importEncryptedBackupWithFieldSecrets", importEncryptedBackupWithFieldSecrets)
     run("importPlainPayloadDoesNotTouchKeychain", importPlainPayloadDoesNotTouchKeychain)

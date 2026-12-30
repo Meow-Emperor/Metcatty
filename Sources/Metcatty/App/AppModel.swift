@@ -291,16 +291,32 @@ final class AppModel: SSHInteraction {
         closePane(session, in: tab)
     }
 
-    func closeTab(_ id: UUID) {
-        guard let idx = tabs.firstIndex(where: { $0.id == id }) else { return }
-        tabs[idx].closeAll()
-        tabs.remove(at: idx)
+    func closeTab(_ id: UUID) { closeTabs([id]) }
+
+    /// Closes several tabs at once (one selection change, one layout save).
+    func closeTabs(_ ids: Set<UUID>) {
+        let closing = tabs.filter { ids.contains($0.id) }
+        guard !closing.isEmpty else { return }
+        for tab in closing { tab.closeAll() }
+        tabs.removeAll { ids.contains($0.id) }
         if !canBroadcast { broadcastEnabled = false }
-        if keyTabId == id { keyTabId = nil }
-        if case .tab(let sel) = selection, sel == id {
+        if let key = keyTabId, ids.contains(key) { keyTabId = nil }
+        if case .tab(let sel) = selection, ids.contains(sel) {
             let attached = tabs.filter { !$0.isDetached }
             selection = attached.last.map { .tab($0.id) } ?? .hosts(group: nil)
         }
+        saveSessionLayout()
+    }
+
+    /// Tab ids in the order the sidebar shows them: main window tabs, then detached ones.
+    var sidebarTabIds: [UUID] {
+        (tabs.filter { !$0.isDetached } + tabs.filter(\.isDetached)).map(\.id)
+    }
+
+    /// Sidebar drag: reorders the main window tabs or the detached ones
+    /// (offsets are those of the dragged group).
+    func moveTabs(detached: Bool, from source: IndexSet, to destination: Int) {
+        tabs = SessionOrder.move(tabs, inGroup: { $0.isDetached == detached }, from: source, to: destination)
         saveSessionLayout()
     }
 

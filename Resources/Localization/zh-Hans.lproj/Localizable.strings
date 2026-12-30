@@ -37,6 +37,9 @@
 "Sessions" = "会话";
 "No open sessions" = "没有打开的会话";
 "Close" = "关闭";
+"Close Other Sessions" = "关闭其他会话";
+"Close Sessions Below" = "关闭下方会话";
+"Close All Sessions" = "关闭所有会话";
 
 /* MARK: - Prompts */
 "Password required" = "需要密码";

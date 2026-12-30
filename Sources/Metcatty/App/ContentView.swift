@@ -163,21 +163,26 @@ struct SidebarView: View {
                             if tab.root != nil {
                                 broadcastToggle(tab)
                                 Button("Move Tab to New Window") { model.detach(tab) }
+                                Divider()
                             }
-                            Button("Close") { model.closeTab(tab.id) }
+                            closeButtons(tab)
                         }
                 }
+                .onMove { model.moveTabs(detached: false, from: $0, to: $1) }
                 ForEach(model.tabs.filter(\.isDetached)) { tab in
                     SessionRow(tab: tab)
                         .contentShape(Rectangle())
-                        .onTapGesture { bringToFront(tab) }
+                        // Simultaneous, so the tap doesn't keep the list from starting a row drag.
+                        .simultaneousGesture(TapGesture().onEnded { bringToFront(tab) })
                         .contextMenu {
                             Button("Show Window") { bringToFront(tab) }
                             broadcastToggle(tab)
                             Button("Move Back to Main Window") { model.attach(tab) }
-                            Button("Close") { model.closeTab(tab.id) }
+                            Divider()
+                            closeButtons(tab)
                         }
                 }
+                .onMove { model.moveTabs(detached: true, from: $0, to: $1) }
             }
         }
         .listStyle(.sidebar)
@@ -212,6 +217,20 @@ struct SidebarView: View {
 
     private func bringToFront(_ tab: WorkspaceTab) {
         NSApp.windows.first { $0.identifier?.rawValue == "tab-\(tab.id.uuidString)" }?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Close items of a session's context menu; "others", "below" and "all"
+    /// follow the sidebar's order and include detached windows.
+    @ViewBuilder
+    private func closeButtons(_ tab: WorkspaceTab) -> some View {
+        let ids = model.sidebarTabIds
+        let below = SessionOrder.below(tab.id, in: ids)
+        Button("Close") { model.closeTab(tab.id) }
+        Button("Close Other Sessions") { model.closeTabs(Set(ids).subtracting([tab.id])) }
+            .disabled(ids.count < 2)
+        Button("Close Sessions Below") { model.closeTabs(Set(below)) }
+            .disabled(below.isEmpty)
+        Button("Close All Sessions") { model.closeTabs(Set(ids)) }
     }
 
     private func broadcastToggle(_ tab: WorkspaceTab) -> some View {
