@@ -4,6 +4,10 @@
 #   scripts/bundle.sh debug      # debug build
 # Environment:
 #   METCATTY_VERSION="1.2.3"            # CFBundleShortVersionString (default 0.1.0)
+#   METCATTY_FULL_VERSION="1.2.3-beta.1" # version the updater compares, with the
+#                                       # pre-release part (default = METCATTY_VERSION)
+#   METCATTY_OFFICIAL=1                 # release build: checks for updates by itself
+#                                       # (set by CI only)
 #   METCATTY_BUILD="42"                 # CFBundleVersion (default = METCATTY_VERSION)
 #   METCATTY_ARCHS="arm64 x86_64"       # build per arch and lipo into a universal
 #                                       # binary (default: host arch only)
@@ -13,6 +17,9 @@ cd "$(dirname "$0")/.."
 CONFIG="${1:-release}"
 APP="build/Metcatty.app"
 VERSION="${METCATTY_VERSION:-0.1.0}"
+FULL_VERSION="${METCATTY_FULL_VERSION:-$VERSION}"
+OFFICIAL=false
+[ "${METCATTY_OFFICIAL:-}" = "1" ] && OFFICIAL=true
 BUILD_NUMBER="${METCATTY_BUILD:-$VERSION}"
 ARCHS="${METCATTY_ARCHS:-}"
 
@@ -80,6 +87,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${VERSION}</string>
   <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+  <key>MetcattyVersion</key><string>${FULL_VERSION}</string>
+  <key>MetcattyOfficialBuild</key><${OFFICIAL}/>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleLocalizations</key>

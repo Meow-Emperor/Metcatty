@@ -1052,6 +1052,7 @@ await MainActor.run {
     runAIPermissionChecks()
     runAIContextChecks()
     runAIStage5Checks()
+    runUpdateChecks()
 }
 await runAIAsyncChecks()
 await runAIChatAsyncChecks()

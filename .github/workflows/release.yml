@@ -102,6 +102,9 @@ jobs:
       - name: Build Metcatty.app (${{ matrix.arch }})
         env:
           METCATTY_VERSION: ${{ needs.prepare.outputs.short }}
+          # The in-app updater compares this one (keeps "-beta.1").
+          METCATTY_FULL_VERSION: ${{ needs.prepare.outputs.version }}
+          METCATTY_OFFICIAL: "1"
           METCATTY_BUILD: ${{ github.run_number }}
           METCATTY_ARCHS: ${{ matrix.arch }}
         run: scripts/bundle.sh release
@@ -116,7 +119,14 @@ jobs:
             exit 1
           fi
           codesign --verify --deep --strict --verbose=2 build/Metcatty.app
-          plutil -p build/Metcatty.app/Contents/Info.plist | grep -E 'CFBundle(ShortVersionString|Version)'
+          PLIST=build/Metcatty.app/Contents/Info.plist
+          plutil -p "$PLIST" | grep -E 'CFBundle(ShortVersionString|Version)|Metcatty(Version|OfficialBuild)'
+          # Installed copies refuse an update whose version differs from its tag.
+          if [ "$(plutil -extract MetcattyVersion raw "$PLIST")" != "$VERSION" ] \
+            || [ "$(plutil -extract MetcattyOfficialBuild raw "$PLIST")" != "true" ]; then
+            echo "::error::Info.plist has the wrong updater keys"
+            exit 1
+          fi
 
       - name: Make DMG
         run: scripts/make-dmg.sh build/Metcatty.app "dist/Metcatty-${VERSION}-${ARCH}.dmg" Metcatty

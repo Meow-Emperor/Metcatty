@@ -66,6 +66,8 @@ struct ContentView: View {
         .task {
             model.restoreSessionsIfNeeded()
             model.portForwards.autoStartOnce()
+            model.updates.showWindow = { if !model.isLocked { openWindow(id: UpdateWindow.id) } }
+            model.updates.start()
         }
         .background(WindowObserver(identifier: "main-window") { _ in
             model.keyTabId = nil
@@ -205,6 +207,7 @@ struct SidebarView: View {
                 .fixedSize()
                 .help("Add")
                 Spacer()
+                UpdateSidebarButton()
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)

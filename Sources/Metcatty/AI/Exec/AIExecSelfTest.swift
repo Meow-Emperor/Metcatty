@@ -266,6 +266,14 @@ enum AIExecSelfTestLauncher {
             app.run()
             return true
         }
+        if let dir = env["METCATTY_UPDATE_SELFTEST"], !dir.isEmpty {
+            let app = NSApplication.shared
+            app.setActivationPolicy(.prohibited)
+            let test = UpdateSelfTest(outDir: URL(fileURLWithPath: dir), server: env["METCATTY_UPDATE_SELFTEST_SERVER"].flatMap(URL.init(string:)))
+            Task { @MainActor in await test.run() }
+            app.run()
+            return true
+        }
         guard let dir = env["METCATTY_AI_SELFTEST"], !dir.isEmpty else { return false }
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)

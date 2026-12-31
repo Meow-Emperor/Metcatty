@@ -40,6 +40,7 @@ private struct GeneralSettingsTab: View {
             }
             Toggle("Reopen previous sessions at launch", isOn: $s.restoreSessions)
                 .onChange(of: s.restoreSessions) { model.saveSessionLayout() }
+            UpdateSettingsSection()
         }
         .formStyle(.grouped)
     }

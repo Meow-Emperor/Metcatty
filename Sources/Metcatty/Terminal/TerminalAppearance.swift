@@ -104,7 +104,7 @@ struct TerminalAppearance {
 @MainActor
 @Observable
 final class AppSettings {
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
     // MARK: Terminal appearance
     var themeId: String { didSet { defaults.set(themeId, forKey: "terminal.themeId"); bump() } }
@@ -189,6 +189,12 @@ final class AppSettings {
 
     var appLockEnabled: Bool { didSet { defaults.set(appLockEnabled, forKey: "security.appLock") } }
 
+    // MARK: Updates
+    var autoCheckUpdates: Bool { didSet { defaults.set(autoCheckUpdates, forKey: "update.autoCheck") } }
+    /// Version the user doesn't want to be told about.
+    var skippedUpdate: String? { didSet { defaults.set(skippedUpdate, forKey: "update.skipped") } }
+    var lastUpdateCheck: Date? { didSet { defaults.set(lastUpdateCheck, forKey: "update.lastCheck") } }
+
     // Catty Agent settings live in AISettingsStore (Sources/Metcatty/AI/Model).
 
     /// "system", "zh-Hans" or "en". Stored as the app-level `AppleLanguages`
@@ -217,8 +223,8 @@ final class AppSettings {
         ("en", "English"),
     ]
 
-    init() {
-        let d = UserDefaults.standard
+    init(defaults d: UserDefaults = .standard) {
+        defaults = d
         themeId = d.string(forKey: "terminal.themeId") ?? "netcatty-dark"
         fontName = d.string(forKey: "terminal.fontName") ?? "SF Mono"
         let size = d.double(forKey: "terminal.fontSize")
@@ -251,6 +257,9 @@ final class AppSettings {
         autoReconnectAttempts = ra > 0 ? ra : 5
         restoreSessions = d.object(forKey: "app.restoreSessions") as? Bool ?? true
         appLockEnabled = d.bool(forKey: "security.appLock")
+        autoCheckUpdates = d.object(forKey: "update.autoCheck") as? Bool ?? true
+        skippedUpdate = d.string(forKey: "update.skipped")
+        lastUpdateCheck = d.object(forKey: "update.lastCheck") as? Date
         let lang = d.string(forKey: "app.language") ?? "system"
         language = lang
         launchLanguage = lang

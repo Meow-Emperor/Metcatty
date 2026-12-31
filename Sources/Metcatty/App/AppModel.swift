@@ -86,6 +86,7 @@ final class AppModel: SSHInteraction {
     /// Catty Agent turn runtime (one engine per chat session).
     @ObservationIgnored private(set) lazy var ai = AIAgentRuntime(app: self)
     @ObservationIgnored private(set) lazy var portForwards = PortForwardManager(vault: vault, connector: connector)
+    @ObservationIgnored lazy var updates = makeUpdateController()
     @ObservationIgnored var didRestoreSessions = false
 
     /// Where Catty Agent settings and chats are stored (self tests use their own).

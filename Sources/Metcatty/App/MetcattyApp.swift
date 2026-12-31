@@ -31,6 +31,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MetcattyApp.sharedModel.stopAllSessionLogs()
             MetcattyApp.sharedModel.saveSessionLayout()
             MetcattyApp.sharedModel.connectionLogs.save()
+            // Last: may start the script that replaces the app once it has quit.
+            MetcattyApp.sharedModel.updates.willTerminate()
         }
     }
 }
@@ -71,6 +73,16 @@ struct MetcattyApp: App {
         }
         .windowToolbarStyle(.unified)
 
+        Window("Software Update", id: UpdateWindow.id) {
+            UpdateWindow()
+                .environment(model)
+                .environment(\.locale, model.settings.locale ?? .current)
+        }
+        .windowResizability(.contentSize)
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .commandsRemoved()
+
         Settings {
             SettingsView()
                 .environment(model)
@@ -89,6 +101,10 @@ struct MetcattyCommands: Commands {
     let model: AppModel
 
     var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button("Check for Updates…") { model.updates.check() }
+                .disabled(model.isLocked)
+        }
         CommandGroup(replacing: .newItem) {
             Button("New Local Terminal") { model.openLocalTerminal() }
                 .keyboardShortcut("t", modifiers: .command)
