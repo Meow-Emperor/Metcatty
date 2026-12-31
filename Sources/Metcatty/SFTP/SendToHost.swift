@@ -1,7 +1,9 @@
 // Metcatty — GPL-3.0-or-later.
 // "Copy to Session/Host": sends files from an SFTP pane to another machine
-// (replaces typing scp). Data is streamed through this Mac by the shared
-// TransferQueue, so the two servers don't need to reach each other.
+// (replaces typing scp). Between two servers, scp runs on the source server
+// and the data goes straight to the target (ScpSender). When the source can't
+// reach or log in to the target, and for files of this Mac, the shared
+// TransferQueue streams the data over SFTP.
 import AppKit
 import Foundation
 import MetcattyCore
@@ -14,6 +16,8 @@ struct SendRequest: Identifiable {
     let host: Host
     /// Destination folders to offer; the first one is pre-filled.
     let folders: [String]
+    /// The files are on a server, which can send them itself.
+    let fromServer: Bool
 }
 
 private struct SendFolderMissing: LocalizedError {
@@ -43,7 +47,7 @@ extension AppModel {
                 let folders = ([cwd, SendHistory.folders[host.id], "~", sourceFolder] + marks.map(\.path))
                     .compactMap { $0 }
                     .filter { !$0.isEmpty && seen.insert($0).inserted }
-                pick(SendRequest(entries: entries, host: host, folders: folders))
+                pick(SendRequest(entries: entries, host: host, folders: folders, fromServer: !pane.isLocal))
             }
         }
 
@@ -87,7 +91,8 @@ extension AppModel {
                 if let retried { transfers.remove(retried) }
                 var remaining = entries.count
                 let items = transfers.enqueue(entries, from: source, to: dir, on: target,
-                                              targetName: host.displayName, keepMode: true) {
+                                              targetName: host.displayName, keepMode: true,
+                                              scp: scpSender(from: source, to: host)) {
                     remaining -= 1
                     if remaining == 0 { Task { await target.close() } }
                 }
@@ -101,6 +106,22 @@ extension AppModel {
             }
             if retried == nil { pane.busy = nil }
         }
+    }
+
+    /// nil when the files are on this Mac. Call after connecting to `host`:
+    /// that is what makes its host key known.
+    private func scpSender(from source: any FileBackend, to host: Host) -> ScpSender? {
+        guard let client = (source as? SFTPFileBackend)?.execClient else { return nil }
+        let port = connector.effectivePort(host)
+        let known = vault.knownHost(hostname: host.hostname, port: port)
+        let fingerprints = known.flatMap { k in
+            [k.fingerprint, k.publicKey, KnownHostsValidator.fingerprint(base64: k.publicKey)].compactMap { $0 }
+                .map { $0.hasPrefix("SHA256:") ? String($0.dropFirst(7)) : $0 }
+        }
+        let target = ScpCommand.Target(username: connector.username(for: host), hostname: host.hostname, port: port,
+                                       hostKeyTypes: known.map(\.keyType))
+        return ScpSender(client: client, target: target, fingerprints: Set(fingerprints),
+                         password: connector.savedPassword(for: host))
     }
 
     private func setRetry(of item: TransferItem, entry: FileEntry, from pane: FilePaneModel, sourceId: String?,
@@ -176,8 +197,14 @@ struct SendToHostDialog: View {
                 .fixedSize()
                 .help("Suggested folders")
             }
-            Text("Absolute path, or relative to the home folder. The data passes through this Mac.")
-                .font(.caption).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Absolute path, or relative to the home folder.")
+                if request.fromServer {
+                    Text("The source server sends the files directly with scp. It logs in with its own keys, or with the password saved here for the destination. If that is not possible, the data passes through this Mac.")
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)

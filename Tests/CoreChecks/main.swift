@@ -93,6 +93,36 @@ func splitMetrics() {
     check(SplitMetrics.moveDivider(after: 2, to: 10, lengths: [300, 300, 300], minimum: 80) == [300, 300, 300])
 }
 
+func scpCommand() {
+    let target = ScpCommand.Target(username: "me", hostname: "10.0.0.2", port: 2222, hostKeyTypes: ["ssh-ed25519"])
+    let plain = ScpCommand.script(source: "/a/it's", recursive: true, target: target, path: "/b/c")
+    check(plain.hasPrefix("exec sh -c '") && plain.contains("me@10.0.0.2:/b/c") && !plain.contains("-O"))
+    check(plain.contains("HostKeyAlgorithms=ssh-ed25519") && plain.contains("2222"))
+    // Paths the remote shell would change use the old protocol.
+    check(ScpCommand.script(source: "/a", recursive: false, target: target, path: "/b/$x y").contains("O=-O"))
+    var v6 = target
+    v6.hostname = "fe80::1"
+    check(ScpCommand.script(source: "/a", recursive: false, target: v6, path: "/b").contains("me@[fe80::1]:/b"))
+
+    let fp = String(repeating: "Ab+/", count: 10) + "xyz"
+    let ask = "The authenticity of host 'h' can't be established.\nED25519 key fingerprint is SHA256:\(fp).\nAre you sure you want to continue connecting (yes/no/[fingerprint])? "
+    check(ScpCommand.prompt(in: ask) == .hostKey(fingerprint: fp))
+    check(ScpCommand.prompt(in: "Are you sure you want to continue connecting (yes/no)? ") == .hostKey(fingerprint: nil))
+    check(ScpCommand.prompt(in: "Warning: Permanently added 'h'\nme@h's password: ") == .password)
+    check(ScpCommand.prompt(in: "(me@h) Password: ") == .password)
+    check(ScpCommand.prompt(in: "Enter passphrase for key '/k': ") == .passphrase)
+    // Never answered with the saved password.
+    check(ScpCommand.prompt(in: "New password: ") == .unknown("New password:"))
+    check(ScpCommand.prompt(in: "Verification code: ") == .unknown("Verification code:"))
+    check(ScpCommand.prompt(in: "me@h's password: \n") == nil && ScpCommand.prompt(in: "") == nil)
+
+    let denied = "me@h: Permission denied (publickey,password).\nlost connection\n"
+    check(ScpCommand.neverConnected(exitCode: 1, output: denied))
+    check(ScpCommand.message(in: denied) == "me@h: Permission denied (publickey,password).")
+    check(ScpCommand.message(in: "scp: dest open \"/b\": Permission denied\nscp: failed to upload file /a to /b\n") == "scp: dest open \"/b\": Permission denied")
+    check(!ScpCommand.neverConnected(exitCode: 1, output: "scp: dest open \"/b\": Permission denied\n"))
+}
+
 func fileModes() {
     func file(_ source: UInt32, _ created: UInt32) -> UInt32 { FileMode.copied(source: source, created: created, isDirectory: false) }
     func dir(_ source: UInt32, _ created: UInt32) -> UInt32 { FileMode.copied(source: source, created: created, isDirectory: true) }
@@ -971,6 +1001,7 @@ await MainActor.run {
     run("hostDecodesNetcattyShapeLeniently", hostDecodesNetcattyShapeLeniently)
     run("groupTree", groupTree)
     run("sessionOrder", sessionOrder)
+    run("scpCommand", scpCommand)
     run("fileModes", fileModes)
     run("splitMetrics", splitMetrics)
     run("safeStorageRoundTrip", safeStorageRoundTrip)

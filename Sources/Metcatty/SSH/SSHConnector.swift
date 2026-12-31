@@ -239,6 +239,16 @@ final class SSHConnector {
         return NSUserName()
     }
 
+    /// Saved password of the host or its identity; nil when the host is set
+    /// to log in without passwords.
+    func savedPassword(for host: Host) -> String? {
+        let group = vault.groupConfig(for: host.group)
+        let method = host.authMethod ?? group?.authMethod ?? .auto
+        guard method == .auto || method == .password else { return nil }
+        return vault.secrets.get(.hostPassword(hostId: host.id))
+            ?? vault.identity(id: host.identityId ?? group?.identityId).flatMap { vault.secrets.get(.identityPassword(identityId: $0.id)) }
+    }
+
     /// Public keys to offer: explicit vault key, identity key, key files, then
     /// the default ~/.ssh keys (auto mode only). Certificates come from the
     /// vault key or a `<key>-cert.pub` file next to it.
@@ -308,7 +318,6 @@ final class SSHConnector {
 
     private func makeSettings(for host: Host, watchdog: HandshakeWatchdog, relay: ProgressRelay) throws -> SSHClientSettings {
         let group = vault.groupConfig(for: host.group)
-        let identity = vault.identity(id: host.identityId ?? group?.identityId)
         let user = username(for: host)
         let authMethod = host.authMethod ?? group?.authMethod ?? .auto
         let usesKeys = authMethod != .password
@@ -325,8 +334,7 @@ final class SSHConnector {
         options.legacyRSA = host.legacyAlgorithms == true
         options.allowPassword = usesPassword
         if usesPassword {
-            options.password = vault.secrets.get(.hostPassword(hostId: host.id))
-                ?? identity.flatMap { vault.secrets.get(.identityPassword(identityId: $0.id)) }
+            options.password = savedPassword(for: host)
         }
         options.preferKeyboardInteractive = host.requiresMfa == true
         if let uri = vault.secrets.get(.hostTotp(hostId: host.id)), let totp = TOTPConfig(uri: uri) {

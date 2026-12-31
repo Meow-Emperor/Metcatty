@@ -165,7 +165,7 @@ private struct TransferRow: View {
                 ProgressView(value: item.fraction)
                     .progressViewStyle(.linear)
                     .tint(color)
-                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1).help(detail)
             }
             if item.isActive {
                 Button { item.task?.cancel() } label: { Image(systemName: "xmark.circle.fill") }
@@ -181,6 +181,8 @@ private struct TransferRow: View {
         }
     }
 
+    private var route: String { item.route.map { " · \($0)" } ?? "" }
+
     private var detail: String {
         switch item.state {
         case .queued: return String(localized: "Waiting…")
@@ -188,8 +190,8 @@ private struct TransferRow: View {
         case .running:
             let pct = Int(item.fraction * 100)
             let file = item.currentFile.map { " · \($0)" } ?? ""
-            return "\(ByteCountFormatter.file(item.transferred)) / \(ByteCountFormatter.file(item.total)) • \(pct)%\(file)"
-        case .done: return String(localized: "Completed") + " · " + ByteCountFormatter.file(item.total)
+            return "\(ByteCountFormatter.file(item.transferred)) / \(ByteCountFormatter.file(item.total)) • \(pct)%\(route)\(file)"
+        case .done: return String(localized: "Completed") + " · " + ByteCountFormatter.file(item.total) + route
         case .failed(let m): return String(localized: "Failed") + ": " + m
         case .cancelled: return String(localized: "Cancelled")
         case .skipped: return String(localized: "Skipped")

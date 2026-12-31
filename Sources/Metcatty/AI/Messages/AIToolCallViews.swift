@@ -311,11 +311,11 @@ struct AIApprovalCard: View {
             decide(.reject)
             return .handled
         }
-        .confirmationDialog("Run a high-risk command?", isPresented: $confirmDangerous) {
-            Button("Run", role: .destructive) { decide(.run) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(verbatim: command)
+        .sheet(isPresented: $confirmDangerous) {
+            AIDangerousCommandSheet(command: hasCommand ? command : (summary ?? call.name),
+                                    target: call.target, warning: call.warning, touch: touch) {
+                decide(.run)
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text("Waiting for approval: \(hasCommand ? command : (summary ?? call.name))"))
@@ -344,5 +344,59 @@ struct AIApprovalCard: View {
         NSPasteboard.general.setString(command, forType: .string)
         copied = true
         Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
+    }
+}
+
+/// Second confirmation for a high-risk command. A system dialog grows with its
+/// message and pushes the buttons off screen for long scripts, so the command
+/// scrolls here and the buttons stay visible.
+private struct AIDangerousCommandSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let command: String
+    let target: String?
+    let warning: String?
+    /// Restarts the approval's idle clock while the user reads the command.
+    let touch: () -> Void
+    let run: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Run a high-risk command?").font(.headline)
+            if let target {
+                Label("Target: \(target)", systemImage: "server.rack").font(.callout.bold())
+            }
+            ScrollView {
+                Text(verbatim: command)
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }
+            .onScrollGeometryChange(for: Int.self) { Int($0.contentOffset.y / 40) } action: { _, _ in touch() }
+            // Short commands shrink the sheet; long ones scroll.
+            .frame(maxHeight: 320)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(Color.black.opacity(0.25), in: RoundedRectangle(cornerRadius: 6))
+            if let warning {
+                Label("High-risk command: \(warning). Check it carefully before running.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption).foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            // No default action: Return must never approve (D-09).
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Run", role: .destructive) {
+                    dismiss()
+                    run()
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+        .onAppear { touch() }
+        .onHover { inside in if inside { touch() } }
     }
 }

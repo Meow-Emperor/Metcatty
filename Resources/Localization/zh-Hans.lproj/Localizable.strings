@@ -963,5 +963,13 @@
 "Copy to %@" = "复制到 %@";
 "Connecting to %@…" = "正在连接 %@…";
 "Suggested folders" = "常用目录";
-"Absolute path, or relative to the home folder. The data passes through this Mac." = "绝对路径，或相对于主目录的路径。数据经由本机中转。";
+"Absolute path, or relative to the home folder." = "绝对路径，或相对于主目录的路径。";
+"The source server sends the files directly with scp. It logs in with its own keys, or with the password saved here for the destination. If that is not possible, the data passes through this Mac." = "由源服务器用 scp 直接发送。它用自己的密钥登录目标，或使用这里为目标主机保存的密码。无法直连时，数据改为经由本机中转。";
+"through this Mac: %@" = "经本机中转：%@";
+"the source server doesn't allow running commands" = "源服务器不允许执行命令";
+"scp is not installed on the source server" = "源服务器上没有安装 scp";
+"the source server reaches a different machine at %@" = "从源服务器访问 %@ 时，对方的主机密钥与已信任的不一致";
+"the source server has no accepted key and no password is saved for the destination" = "源服务器没有可用的密钥，目标主机也没有保存可用的密码";
+"The connection to the source server was lost." = "与源服务器的连接已断开。";
+"scp finished, but the copy was not found." = "scp 已结束，但在目标位置找不到文件。";
 "“%@” cannot be copied onto itself: both connections lead to the same machine." = "无法将“%@”复制到它自身：两个连接指向同一台机器。";

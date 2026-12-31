@@ -21,6 +21,8 @@ final class TransferItem: Identifiable {
     var speed: Double = 0
     var state: State = .queued
     var currentFile: String?
+    /// How the data travels ("Copy to Session/Host" only).
+    var route: String?
     @ObservationIgnored var task: Task<Void, Never>?
     @ObservationIgnored var restart: (() -> Void)?
     @ObservationIgnored private var sampleTime = Date()
@@ -76,12 +78,15 @@ final class TransferQueue {
     /// `move` deletes each source after it was copied successfully.
     /// `onFinished` runs after each item (and again after a retry).
     /// `targetName` (a host) is shown in front of the folder. `keepMode` gives
-    /// new items the permission bits of their source, as scp does.
+    /// new items the permission bits of their source, as scp does. With `scp`
+    /// the source server sends the data itself; when it can't, the data is
+    /// streamed through this Mac as usual.
     @discardableResult
     func enqueue(
         _ sources: [FileEntry], from source: any FileBackend,
         to targetDir: String, on target: any FileBackend,
         move: Bool = false, targetName: String? = nil, keepMode: Bool = false,
+        scp: ScpSender? = nil,
         onFinished: @escaping @MainActor () -> Void
     ) -> [TransferItem] {
         let batch = Batch(total: sources.count)
@@ -98,7 +103,7 @@ final class TransferQueue {
                 self.schedule {
                     item.task = Task {
                         await self.run(item, src: src, from: source, targetDir: targetDir, on: target,
-                                       move: move, keepMode: keepMode, batch: batch)
+                                       move: move, keepMode: keepMode, scp: scp, batch: batch)
                         self.finishedOne()
                         onFinished()
                     }
@@ -153,11 +158,11 @@ final class TransferQueue {
         }
     }
 
-    private struct Job { let src: String; let dst: String; let isDir: Bool; let size: UInt64; let mode: UInt32? }
+    private struct Job { let src: String; let dst: String; let isDir: Bool; let size: UInt64; let mode: UInt32?; var isLink = false }
 
     private func run(_ item: TransferItem, src: FileEntry, from source: any FileBackend,
                      targetDir: String, on target: any FileBackend,
-                     move: Bool, keepMode: Bool, batch: Batch) async {
+                     move: Bool, keepMode: Bool, scp: ScpSender?, batch: Batch) async {
         defer { batch.remaining -= 1 }
         if batch.stopped { item.state = .cancelled; return }
         do {
@@ -198,6 +203,16 @@ final class TransferQueue {
                 return
             }
 
+            if let scp {
+                if scp.unavailable == nil,
+                   try await sendDirectly(item, src: src, from: source, to: dstPath, on: target, merge: merge, scp: scp) {
+                    item.state = .done
+                    item.currentFile = nil
+                    return
+                }
+                item.route = String(localized: "through this Mac: \(scp.unavailable ?? "")")
+            }
+
             item.state = .scanning
             var jobs: [Job] = []
             try await scan(src, from: source, to: dstPath, into: &jobs)
@@ -228,6 +243,66 @@ final class TransferQueue {
         }
     }
 
+    /// scp on the source server. False when that server can't use the target
+    /// (reason in `scp.unavailable`) and nothing was copied.
+    private func sendDirectly(_ item: TransferItem, src: FileEntry, from source: any FileBackend, to dstPath: String,
+                              on target: any FileBackend, merge: Bool, scp: ScpSender) async throws -> Bool {
+        item.state = .scanning
+        item.route = "scp"
+        let progress = Task { await self.followProgress(item, src: src, from: source, to: dstPath, on: target) }
+        defer { progress.cancel() }
+        // An existing folder must be given as its parent, or scp nests the copy.
+        let path = merge ? FilePath.join(FilePath.parent(dstPath), "") : dstPath
+        switch try await scp.copy(src.path, recursive: src.isDirectory || src.isSymlink, to: path) {
+        case .done:
+            guard try await target.stat(dstPath) != nil else { throw ScpFailed(message: String(localized: "scp finished, but the copy was not found.")) }
+            item.transferred = item.total
+            return true
+        case .failed(let message):
+            throw ScpFailed(message: message)
+        case .unavailable(let reason):
+            // Broke off half-way: don't silently start over the slow way.
+            // (Files that existed before a merge count as progress.)
+            if item.transferred > 0, !merge { throw ScpFailed(message: reason) }
+            scp.unavailable = reason
+            item.transferred = 0
+            item.speed = 0
+            return false
+        }
+    }
+
+    /// The data doesn't pass through here, so watch the files grow. scp works
+    /// in directory order, the order of `scan`.
+    private func followProgress(_ item: TransferItem, src: FileEntry, from source: any FileBackend,
+                                to dstPath: String, on target: any FileBackend) async {
+        var jobs: [Job] = []
+        guard (try? await scan(src, from: source, to: dstPath, into: &jobs)) != nil, !Task.isCancelled else { return }
+        let files = jobs.filter { !$0.isDir }
+        item.total = files.reduce(0) { $0 + $1.size }
+        item.state = .running
+        var index = 0
+        var finished: UInt64 = 0
+        while !Task.isCancelled {
+            var partial: UInt64 = 0
+            while index < files.count {
+                let job = files[index]
+                let found = try? await target.stat(job.dst)
+                if Task.isCancelled { return }
+                guard let found else { break }
+                item.currentFile = FilePath.name(job.src)
+                // Links are followed by scp: their size is not known here.
+                guard job.isLink || found.isDirectory || found.size == job.size else {
+                    partial = min(found.size ?? 0, job.size)
+                    break
+                }
+                finished += job.size
+                index += 1
+            }
+            item.add(Int(max(finished + partial, item.transferred) - item.transferred))
+            try? await Task.sleep(for: .milliseconds(400))
+        }
+    }
+
     /// Two connections can lead to the same server (two host entries, two
     /// tabs). Then an equal path is the source itself, and replacing or merging
     /// would destroy it. A short-lived file made on one side tells for sure.
@@ -250,7 +325,7 @@ final class TransferQueue {
             }
         } else {
             jobs.append(Job(src: entry.path, dst: dst, isDir: false, size: entry.size ?? 0,
-                            mode: entry.isSymlink ? nil : entry.permissions))
+                            mode: entry.isSymlink ? nil : entry.permissions, isLink: entry.isSymlink))
         }
     }
 
@@ -287,6 +362,11 @@ final class TransferQueue {
         while try await backend.stat(FilePath.join(dir, FilePath.numbered(name, n))) != nil { n += 1 }
         return FilePath.numbered(name, n)
     }
+}
+
+private struct ScpFailed: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
 }
 
 private struct CopyOntoItself: LocalizedError {

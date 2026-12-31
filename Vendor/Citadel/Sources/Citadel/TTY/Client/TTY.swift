@@ -269,6 +269,7 @@ extension SSHClient {
     internal func _executeCommandStream(
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
         mode: CommandMode,
+        commandPTY: SSHChannelRequestEvent.PseudoTerminalRequest? = nil,
         onExitStatus: (@Sendable (Int) -> Void)? = nil
     ) async throws -> (channel: Channel, output: AsyncThrowingStream<ExecCommandOutput, Error>) {
         let (stream, streamContinuation) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
@@ -333,6 +334,9 @@ extension SSHClient {
                 wantReply: true
             ))
         case .command(let command):
+            if let commandPTY {
+                try await channel.triggerUserOutboundEvent(commandPTY)
+            }
             try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ExecRequest(
                 command: command,
                 wantReply: true
@@ -428,16 +432,19 @@ extension SSHClient {
     /// (absent when the command ended by a signal or the channel was closed),
     /// and the channel is closed when `perform` returns or throws — including
     /// on task cancellation — so callers own the channel's lifetime.
+    /// With `pty` the command runs in a pseudo-terminal (like `ssh -t`).
     @available(macOS 15.0, *)
     public func withExec(
         _ command: String,
         environment: [SSHChannelRequestEvent.EnvironmentRequest] = [],
+        pty: SSHChannelRequestEvent.PseudoTerminalRequest? = nil,
         onExitStatus: @escaping @Sendable (Int) -> Void,
         perform: (_ inbound: TTYOutput, _ outbound: TTYStdinWriter) async throws -> Void
     ) async throws {
         let (channel, output) = try await _executeCommandStream(
             environment: environment,
             mode: .command(command),
+            commandPTY: pty,
             onExitStatus: onExitStatus
         )
 
